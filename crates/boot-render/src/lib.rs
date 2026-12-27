@@ -38,6 +38,23 @@ impl RgbaColor {
     pub const fn to_rgba_bytes(self) -> [u8; 4] {
         [self.r, self.g, self.b, self.a]
     }
+
+    /// Converts straight 8-bit RGBA into premultiplied RGBA8888 bytes (`r, g, b <= a`),
+    /// preserving exact channel values when `a == 255`.
+    #[must_use]
+    pub const fn to_premultiplied_rgba_bytes(self) -> [u8; 4] {
+        if self.a == 255 {
+            return [self.r, self.g, self.b, 255];
+        }
+        if self.a == 0 {
+            return [0, 0, 0, 0];
+        }
+        let a = self.a as u16;
+        let r = ((self.r as u16) * a + 127) / 255;
+        let g = ((self.g as u16) * a + 127) / 255;
+        let b = ((self.b as u16) * a + 127) / 255;
+        [r as u8, g as u8, b as u8, self.a]
+    }
 }
 
 /// Platform-independent RGBA8888 pixel surface produced by the Shared Render Core.
@@ -106,12 +123,13 @@ impl FrameSurface {
         rgb
     }
 
-    /// Fills every pixel in the surface with `color`.
+    /// Fills every pixel in the surface with `color`, premultiplying RGB by alpha
+    /// to uphold the ADR-0004 premultiplied RGBA8888 surface invariant.
     pub fn clear(&mut self, color: RgbaColor) {
         self.pixels
             .as_chunks_mut::<4>()
             .0
-            .fill(color.to_rgba_bytes());
+            .fill(color.to_premultiplied_rgba_bytes());
     }
 
     /// Returns the pixel color at `(x, y)` or `None` when out of bounds.

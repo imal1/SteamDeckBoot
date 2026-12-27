@@ -29,17 +29,28 @@ Options:
 EOF
 }
 
+require_opt_arg() {
+  if [ "$#" -lt 2 ]; then
+    echo "bench-render: missing value for $1" >&2
+    usage >&2
+    exit 2
+  fi
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --iterations)
+      require_opt_arg "$@"
       ITERATIONS="$2"
       shift 2
       ;;
     --keep-dir)
+      require_opt_arg "$@"
       KEEP_DIR="$2"
       shift 2
       ;;
     --timeout)
+      require_opt_arg "$@"
       TIMEOUT_SECS="$2"
       shift 2
       ;;
@@ -134,8 +145,29 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/deckboot-render-bench.XXXXXX")"
+QEMU_PID=""
+
+stop_qemu_if_running() {
+  if [ -n "${QEMU_PID:-}" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
+    kill "$QEMU_PID" 2>/dev/null || true
+    local waited=0
+    while kill -0 "$QEMU_PID" 2>/dev/null && [ "$waited" -lt 20 ]; do
+      sleep 0.1
+      waited=$((waited + 1))
+    done
+    if kill -0 "$QEMU_PID" 2>/dev/null; then
+      kill -9 "$QEMU_PID" 2>/dev/null || true
+    fi
+    wait "$QEMU_PID" 2>/dev/null || true
+  fi
+  QEMU_PID=""
+}
+
 cleanup() {
-  if [ -n "$KEEP_DIR" ]; then
+  stop_qemu_if_running
+  if [ -n "$KEEP_DIR" ] && [ -d "$TMP_DIR" ]; then
+    find "$TMP_DIR" -type s -delete 2>/dev/null || true
+    rm -rf "${TMP_DIR}/_bins"
     mkdir -p "$KEEP_DIR"
     cp -a "${TMP_DIR}/." "${KEEP_DIR}/"
   fi
@@ -193,6 +225,7 @@ build_uefi_variant() {
 run_qemu_bench() {
   local backend="$1"
   local efi_path="$2"
+  local out_file="$3"
   local run_dir="${TMP_DIR}/qemu_${backend}"
   local serial_log="${run_dir}/serial.log"
   local qemu_err="${run_dir}/qemu.err"
@@ -222,7 +255,7 @@ run_qemu_bench() {
     -drive "if=pflash,format=raw,file=${vars_copy}" \
     -drive "format=raw,file=fat:rw:${esp_dir}" \
     </dev/null >/dev/null 2>"${qemu_err}" &
-  local qemu_pid=$!
+  QEMU_PID=$!
 
   set +e
   python3 - "$serial_log" "$qmp_sock" "$ppm_out" "$TIMEOUT_SECS" <<'PY'
@@ -295,9 +328,20 @@ PY
   local py_status=$?
   set -e
 
-  if kill -0 "$qemu_pid" 2>/dev/null; then
-    wait "$qemu_pid" 2>/dev/null || true
+  if [ "$py_status" -ne 0 ]; then
+    stop_qemu_if_running
+  elif [ -n "${QEMU_PID:-}" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
+    local grace=0
+    while kill -0 "$QEMU_PID" 2>/dev/null && [ "$grace" -lt 30 ]; do
+      sleep 0.1
+      grace=$((grace + 1))
+    done
+    stop_qemu_if_running
+  else
+    wait "$QEMU_PID" 2>/dev/null || true
+    QEMU_PID=""
   fi
+  rm -f "$qmp_sock"
 
   if [ "$py_status" -ne 0 ]; then
     echo "bench-render: QEMU capture failed for ${backend} (status ${py_status})" >&2
@@ -310,7 +354,7 @@ PY
     exit 1
   fi
 
-  tr -d '\000\r' <"$serial_log" | grep -E '^UEFI_BENCH'
+  tr -d '\000\r' <"$serial_log" | grep -E '^UEFI_BENCH' >"$out_file"
 }
 
 echo "==> [1/4] Building & measuring UEFI PE (.efi) binary sizes (standard release)"
@@ -324,8 +368,10 @@ build_uefi_variant "tiny-skia" "bench-tiny-skia" "${TMP_DIR}/tiny_skia_lto.efi" 
 build_uefi_variant "vello_cpu" "bench-vello-cpu" "${TMP_DIR}/vello_cpu_lto.efi" "lto-strip" "$VELLO_UEFI_RUSTFLAGS"
 
 echo "==> [3/4] Running host single-core benchmarks & generating host golden PPMs"
+mkdir -p "${TMP_DIR}/_bins"
 cargo build --release -p boot-render --all-features --example host_bench >/dev/null
-HOST_BIN="${REPO_ROOT}/target/release/examples/host_bench"
+HOST_BIN="${TMP_DIR}/_bins/host_bench_all"
+cp "${REPO_ROOT}/target/release/examples/host_bench" "$HOST_BIN"
 
 HOST_TS_LINE="$("$HOST_BIN" --backend tiny-skia --iterations "$ITERATIONS" --dump-ppm "${TMP_DIR}/host_tiny-skia.ppm")"
 echo "$HOST_TS_LINE"
@@ -335,6 +381,25 @@ echo "$HOST_VC_LINE"
 
 "$HOST_BIN" --compare-backends
 
+echo "--- Host tiny-skia (std + simd, gpui-fast feature-unified parity check) ---"
+cargo build --release -p boot-render --features "tiny-skia/std,tiny-skia/simd" --example host_bench >/dev/null
+HOST_SIMD_BIN="${TMP_DIR}/_bins/host_bench_simd"
+cp "${REPO_ROOT}/target/release/examples/host_bench" "$HOST_SIMD_BIN"
+
+HOST_TS_SIMD_LINE="$("$HOST_SIMD_BIN" --backend tiny-skia --iterations "$ITERATIONS")"
+echo "STD_SIMD ${HOST_TS_SIMD_LINE}"
+
+SCALAR_FULL_SHA="$(extract_field "$HOST_TS_LINE" "full_sha256")"
+SCALAR_SEL1_SHA="$(extract_field "$HOST_TS_LINE" "select1_sha256")"
+SIMD_FULL_SHA="$(extract_field "$HOST_TS_SIMD_LINE" "full_sha256")"
+SIMD_SEL1_SHA="$(extract_field "$HOST_TS_SIMD_LINE" "select1_sha256")"
+
+if [ "$SCALAR_FULL_SHA" != "$SIMD_FULL_SHA" ] || [ "$SCALAR_SEL1_SHA" != "$SIMD_SEL1_SHA" ]; then
+  echo "bench-render: FAIL (tiny-skia std+simd SHA-256 drift vs scalar: full ${SIMD_FULL_SHA} vs ${SCALAR_FULL_SHA}, select1 ${SIMD_SEL1_SHA} vs ${SCALAR_SEL1_SHA})" >&2
+  exit 1
+fi
+echo "SHA256_MATCH_STD_SIMD backend=tiny-skia full=EXACT select1=EXACT sha256=${SIMD_FULL_SHA}"
+
 echo "==> [4/4] Running single-core QEMU/OVMF 1280x800 benchmarks & pixel-for-pixel screenshot checks"
 verify_backend_e2e() {
   local backend="$1"
@@ -342,12 +407,12 @@ verify_backend_e2e() {
   local host_line="$3"
 
   echo "--- QEMU/OVMF run: ${backend} ---"
-  local uefi_out
-  uefi_out="$(run_qemu_bench "$backend" "$efi_path")"
-  echo "$uefi_out"
+  local uefi_out_file="${TMP_DIR}/qemu_${backend}_bench.out"
+  run_qemu_bench "$backend" "$efi_path" "$uefi_out_file"
+  cat "$uefi_out_file"
 
   local uefi_line
-  uefi_line="$(printf '%s\n' "$uefi_out" | grep -E "^UEFI_BENCH backend=${backend} " | head -n 1)"
+  uefi_line="$(awk -v pat="^UEFI_BENCH backend=${backend} " '!found && $0 ~ pat { print; found = 1 }' "$uefi_out_file")"
   if [ -z "$uefi_line" ]; then
     echo "bench-render: missing UEFI_BENCH line for ${backend}" >&2
     exit 1

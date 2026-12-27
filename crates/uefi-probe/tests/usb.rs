@@ -1,6 +1,7 @@
 use uefi_probe::usb::{
     USB_CLASS_HID, UsbEndpointInfo, UsbInterfaceInfo, UsbInterfaceTag, VALVE_VID,
-    classify_usb_interface, format_usb_interface_line, is_hid_interface, is_valve_device,
+    classify_usb_interface, format_usb_endpoints, format_usb_interface_line, is_hid_interface,
+    is_valve_device,
 };
 
 fn sample_usb(
@@ -104,4 +105,36 @@ fn classifies_standard_hid_storage_and_hub_interfaces() {
 
     let hub = sample_usb(0x1D6B, 0x0003, 0, 0x09, 0x00, 0x00, None);
     assert_eq!(classify_usb_interface(&hub), UsbInterfaceTag::Hub);
+}
+
+#[test]
+fn formats_compact_usb_endpoint_list_for_serial_and_screen() {
+    assert_eq!(format_usb_endpoints(&[]), "");
+
+    let single = [UsbEndpointInfo {
+        address: 0x81,
+        attributes: 0x03,
+        max_packet_size: 64,
+        interval: 4,
+    }];
+    assert_eq!(format_usb_endpoints(&single), "[ep81:INT(64B)]");
+
+    let multi = [
+        UsbEndpointInfo {
+            address: 0x81,
+            attributes: 0x03,
+            max_packet_size: 64,
+            interval: 4,
+        },
+        UsbEndpointInfo {
+            address: 0x02,
+            attributes: 0x02,
+            max_packet_size: 512,
+            interval: 0,
+        },
+    ];
+    assert_eq!(
+        format_usb_endpoints(&multi),
+        "[ep81:INT(64B) ep02:BULK(512B)]"
+    );
 }

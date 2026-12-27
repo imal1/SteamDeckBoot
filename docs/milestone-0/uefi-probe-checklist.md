@@ -33,8 +33,8 @@ cargo build --target x86_64-unknown-uefi -p uefi-probe --release
 3. 若出现引导菜单，按提示进入 **Boot From File**（或先进入 **EFI Utility / Setup Utility** -> **Boot From File**）。
 4. 选中外置 U 盘对应的 FAT 分区 -> 进入 `EFI` -> `deckboot-probe` -> 选中 `uefi-probe.efi` 回车启动。
 5. 观察屏幕呈现的四角方向样张与中央信息面板，并逐一测试机身按键、触屏与外接外设的实时回显。
-6. **退出方式**：按下外接键盘 `ESC` 或 `Q` 键（若机身按键已被固件映射为 `ESC` 同样生效），程序将返回 `Status::SUCCESS` 回到固件菜单；若无可用退出键，长按电源键关机即可（因严格只读，断电不会影响任何系统分区或启动顺序）。
-7. 重启验证原生 SteamOS 启动项与 `BootOrder` 保持完全不变。
+6. **退出方式**：按下外接键盘 `ESC` 或 `Q` 键（若机身按键已被固件映射为 `ESC` 同样生效），程序将返回 `Status::SUCCESS` 回到固件菜单；若无可用退出键，长按电源键关机即可（因严格只读，断电不会影响任何内置存储分区或启动顺序）。
+7. 重启验证原生 SteamOS 固件启动项（Firmware Boot Entry）与 `BootOrder` 保持完全不变。
 
 ## 4. 屏幕旋转角判读指南
 

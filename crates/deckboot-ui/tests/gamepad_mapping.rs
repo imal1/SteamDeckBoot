@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use deckboot_ui::focus::SemanticAction;
-use deckboot_ui::gamepad::{GamepadCommand, StickAxis, StickRepeater, map_gamepad_button};
+use deckboot_ui::gamepad::{
+    GamepadCommand, MultiStickRepeater, StickAxis, StickRepeater, map_gamepad_button,
+};
 use gilrs::Button;
 
 #[test]
@@ -122,4 +124,71 @@ fn maps_gilrs_buttons_to_semantic_commands() {
         Some(GamepadCommand::Quit("Start"))
     );
     assert_eq!(map_gamepad_button(Button::North), None);
+}
+
+#[test]
+fn multi_stick_repeater_prevents_jitter_starvation_and_isolates_gamepads() {
+    let mut bank = MultiStickRepeater::new();
+    let mut repeats_pad1 = Vec::new();
+
+    // Deflect pad 1 right at t=0 and feed continuous analog jitter every 20ms.
+    // Even though an axis event arrives on EVERY tick, hold-to-repeat must still fire.
+    assert_eq!(
+        bank.update(1u32, StickAxis::Horizontal, 0.82, Duration::from_millis(0)),
+        Some(SemanticAction::MoveRight)
+    );
+    assert!(bank.poll_all(Duration::from_millis(0)).is_empty());
+
+    let jitter_samples = [0.81_f32, 0.84, 0.79, 0.83, 0.80];
+    for step in 1..=32u64 {
+        let now = Duration::from_millis(step * 20);
+        let sample = jitter_samples[(step as usize) % jitter_samples.len()];
+        assert_eq!(bank.update(1u32, StickAxis::Horizontal, sample, now), None);
+        for (id, action) in bank.poll_all(now) {
+            assert_eq!(id, 1u32);
+            repeats_pad1.push((now, action));
+        }
+    }
+
+    assert_eq!(
+        repeats_pad1,
+        vec![
+            (Duration::from_millis(360), SemanticAction::MoveRight),
+            (Duration::from_millis(480), SemanticAction::MoveRight),
+            (Duration::from_millis(600), SemanticAction::MoveRight),
+        ],
+        "continuous stick jitter must never starve hold-to-repeat"
+    );
+
+    // Multi-gamepad isolation: pad 2 deflecting and releasing must not clobber pad 1.
+    assert_eq!(
+        bank.update(2u32, StickAxis::Vertical, -0.90, Duration::from_millis(620)),
+        Some(SemanticAction::MoveDown)
+    );
+    assert_eq!(
+        bank.update(2u32, StickAxis::Horizontal, 0.0, Duration::from_millis(640)),
+        None
+    );
+
+    // Pad 1 repeats on schedule at 720ms (600 + 120) while pad 2 has not reached 970ms yet.
+    assert_eq!(
+        bank.poll_all(Duration::from_millis(720)),
+        vec![(1u32, SemanticAction::MoveRight)]
+    );
+
+    // At 980ms both pad 1 (due 840ms) and pad 2 (due 970ms) fire independently.
+    assert_eq!(
+        bank.poll_all(Duration::from_millis(980)),
+        vec![
+            (1u32, SemanticAction::MoveRight),
+            (2u32, SemanticAction::MoveDown),
+        ]
+    );
+
+    // Removing disconnected pad 1 stops its repeats without disturbing pad 2.
+    bank.remove(1u32);
+    assert_eq!(
+        bank.poll_all(Duration::from_millis(1100)),
+        vec![(2u32, SemanticAction::MoveDown)]
+    );
 }

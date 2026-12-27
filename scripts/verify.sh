@@ -13,9 +13,11 @@ Usage: scripts/verify.sh [--skip-qemu]
 Runs the full DeckBoot dual-target verification baseline:
   1. Formatting check (cargo fmt --all -- --check)
   2. Host build, clippy (-D warnings), and unit/integration tests
+     (including uefi-probe host lib/tests and boot-render --all-features tests)
   3. UEFI (x86_64-unknown-uefi) build & clippy (-D warnings) across
-     boot-config, boot-render, deckboot-efi, and uefi-probe
-  4. QEMU/OVMF cold-boot smoke tests for deckboot-efi and uefi-probe
+     supported production/probe feature combinations (excluding rejected vello_cpu)
+  4. QEMU/OVMF cold-boot smoke tests (deckboot-efi, uefi-probe headless, and
+     full GOP/Input/USB uefi-probe verification)
 
 Options:
   --skip-qemu   Skip step 4 (QEMU/OVMF smoke tests)
@@ -55,12 +57,17 @@ cargo fmt --all -- --check
 
 echo "==> [2/4] Building, linting, and testing host crates"
 cargo clippy --all-targets -- -D warnings
+cargo clippy -p uefi-probe --lib --tests -- -D warnings
 cargo build
 cargo test
+cargo test -p uefi-probe --lib --tests
+cargo test -p boot-render --all-features --tests
 
 echo "==> [3/4] Building and linting UEFI (x86_64-unknown-uefi) crates"
 cargo clippy --target x86_64-unknown-uefi "${UEFI_CRATES[@]}" -- -D warnings
-cargo clippy --target x86_64-unknown-uefi "${UEFI_CRATES[@]}" --all-features -- -D warnings
+cargo clippy --target x86_64-unknown-uefi -p deckboot-efi --features smoke-shutdown -- -D warnings
+cargo clippy --target x86_64-unknown-uefi -p deckboot-efi --features "bench-tiny-skia smoke-shutdown" -- -D warnings
+cargo clippy --target x86_64-unknown-uefi -p uefi-probe --features smoke-shutdown -- -D warnings
 cargo build --target x86_64-unknown-uefi "${UEFI_CRATES[@]}"
 
 if [ "$SKIP_QEMU" = "1" ]; then
@@ -69,6 +76,7 @@ else
   echo "==> [4/4] Running QEMU/OVMF cold-boot smoke tests"
   "${SCRIPT_DIR}/smoke-qemu.sh" --package deckboot-efi
   "${SCRIPT_DIR}/smoke-qemu.sh" --package uefi-probe
+  "${SCRIPT_DIR}/smoke-uefi-probe.sh"
 fi
 
 echo "==> DeckBoot verification passed."

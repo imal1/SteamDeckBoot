@@ -8,9 +8,15 @@ pub const DEFAULT_WIDTH: u32 = 1280;
 /// Default logical vertical resolution matching Steam Deck's landscape viewport.
 pub const DEFAULT_HEIGHT: u32 = 800;
 
-/// Pixel margin included around a Boot Target card's dirty rect to fully cover
-/// anti-aliased borders and the selected-card highlight halo.
-pub(crate) const CARD_DIRTY_MARGIN: u32 = 6;
+/// Logical expansion (in 1280x800 design units) of the selected-card highlight halo.
+#[cfg_attr(
+    not(any(feature = "backend-tiny-skia", feature = "backend-vello-cpu")),
+    allow(dead_code)
+)]
+pub(crate) const CARD_HALO_EXPAND: f32 = 4.0;
+
+/// Extra anti-aliasing / stroke pixel padding added beyond the scaled halo extent.
+const CARD_DIRTY_AA_PAD: f32 = 2.0;
 
 /// Category of a Boot Target, determining its vector icon in the Shared Render Core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,20 +166,37 @@ impl BootMenuScene {
     }
 
     /// Computes the integer pixel bounding box required to cleanly repaint card
-    /// `index` (including anti-aliased strokes and selection highlight halo).
+    /// `index` (including anti-aliased strokes and the scaled selection highlight halo),
+    /// clamped cleanly against inter-card spacing and frame bounds.
     #[must_use]
     pub fn card_dirty_rect(&self, index: usize) -> Option<DirtyRect> {
         let card = self.card_layout(index)?;
-        let margin = CARD_DIRTY_MARGIN;
+        let scale_x = self.width as f32 / DEFAULT_WIDTH as f32;
+        let scale_y = self.height as f32 / DEFAULT_HEIGHT as f32;
+        let uniform_scale = scale_x.min(scale_y);
+        let height = 116.0 * scale_y;
+        let gap = 20.0 * scale_y;
+        let start_y = 148.0 * scale_y;
 
-        let x0 = (card.x as u32).saturating_sub(margin);
-        let y0 = (card.y as u32).saturating_sub(margin);
+        let pad = CARD_HALO_EXPAND * uniform_scale + CARD_DIRTY_AA_PAD;
 
-        let right_ceil = ceil_u32(card.x + card.width).saturating_add(margin);
-        let bottom_ceil = ceil_u32(card.y + card.height).saturating_add(margin);
+        let x0 = floor_u32((card.x - pad).max(0.0));
+        let x1 = ceil_u32(card.x + card.width + pad).min(self.width);
 
-        let x1 = right_ceil.min(self.width);
-        let y1 = bottom_ceil.min(self.height);
+        let mut y0 = floor_u32((card.y - pad).max(0.0));
+        let mut y1 = ceil_u32(card.y + card.height + pad).min(self.height);
+
+        let gap_midpoint_after = |idx: usize| -> u32 {
+            let next_top = start_y + ((idx + 1) as f32) * (height + gap);
+            ceil_u32(next_top - gap * 0.5)
+        };
+
+        if index > 0 {
+            y0 = y0.max(gap_midpoint_after(index - 1));
+        }
+        if index + 1 < self.targets.len() {
+            y1 = y1.min(gap_midpoint_after(index));
+        }
 
         if x1 <= x0 || y1 <= y0 {
             return None;
@@ -186,6 +209,10 @@ impl BootMenuScene {
             height: y1 - y0,
         })
     }
+}
+
+fn floor_u32(v: f32) -> u32 {
+    if v <= 0.0 { 0 } else { v as u32 }
 }
 
 fn ceil_u32(v: f32) -> u32 {

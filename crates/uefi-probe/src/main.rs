@@ -31,12 +31,12 @@ mod uefi_app {
     };
     use uefi_probe::pattern::{Canvas, corner_sample_points, render_orientation_pattern};
     use uefi_probe::report::{
-        GopDisplayReport, InputDeviceInventory, ProbeReport, format_screen_summary_lines,
-        format_serial_report,
+        GopDisplayReport, InputDeviceInventory, ProbeReport,
+        format_screen_summary_lines_for_display, format_serial_report,
     };
     use uefi_probe::smbios::{
-        SmbiosSpecVersion, SmbiosSystemInfo, parse_entry_point_21, parse_entry_point_30,
-        parse_system_info,
+        SmbiosEntryPoint, SmbiosSpecVersion, SmbiosSystemInfo, parse_entry_point_21,
+        parse_entry_point_30, parse_system_info,
     };
     use uefi_probe::usb::{UsbEndpointInfo, UsbInterfaceInfo};
 
@@ -51,6 +51,15 @@ mod uefi_app {
 
     const MAX_SMBIOS_TABLE_LEN: usize = 4 * 1024 * 1024;
     const MAX_LIVE_EVENTS: usize = 8;
+    #[cfg(not(feature = "smoke-shutdown"))]
+    const MAX_KEY_EVENTS_PER_TICK: usize = 16;
+
+    struct DisplayRenderTarget {
+        handle: Handle,
+        display_index: usize,
+        has_device_path: bool,
+        summary_lines: Vec<String>,
+    }
 
     #[entry]
     fn main() -> Status {
@@ -79,10 +88,14 @@ mod uefi_app {
             system::uefi_revision()
         );
 
-        // 2. Render orientation diagnostic pattern + info panel to all active GOP displays.
-        let summary_lines = format_screen_summary_lines(&report);
+        // 2. Build per-display render targets and draw initial orientation pattern +
+        //    corner verification (preferring physical GOP handles with DevicePath over
+        //    virtual ConSplitter handles when physical handles exist).
+        let render_targets = build_render_targets(&gop_handles, &report);
         let event_ring = EventRing::new(MAX_LIVE_EVENTS);
-        let draw_logs = render_all_displays(&gop_handles, &summary_lines, event_ring.lines());
+        let mut blt_scratch = Vec::new();
+        let draw_logs =
+            render_displays(&render_targets, event_ring.lines(), true, &mut blt_scratch);
 
         #[cfg(feature = "smoke-shutdown")]
         {
@@ -105,8 +118,34 @@ mod uefi_app {
 
         #[cfg(not(feature = "smoke-shutdown"))]
         {
-            emit_post_draw_logs(&draw_logs, gop_handles.is_empty());
-            run_interactive_loop(&gop_handles, &input_handles, &summary_lines, event_ring)
+            emit_post_draw_logs(&draw_logs, render_targets.is_empty());
+            run_interactive_loop(&render_targets, &input_handles, event_ring, blt_scratch)
+        }
+    }
+
+    fn build_render_targets(
+        gop_handles: &[Handle],
+        report: &ProbeReport,
+    ) -> Vec<DisplayRenderTarget> {
+        let all_targets: Vec<DisplayRenderTarget> = gop_handles
+            .iter()
+            .zip(report.displays.iter())
+            .enumerate()
+            .map(|(idx, (&handle, disp))| DisplayRenderTarget {
+                handle,
+                display_index: disp.handle_index,
+                has_device_path: disp.device_path.is_some(),
+                summary_lines: format_screen_summary_lines_for_display(report, idx),
+            })
+            .collect();
+
+        if all_targets.iter().any(|t| t.has_device_path) {
+            all_targets
+                .into_iter()
+                .filter(|t| t.has_device_path)
+                .collect()
+        } else {
+            all_targets
         }
     }
 
@@ -118,8 +157,14 @@ mod uefi_app {
             agent: boot::image_handle(),
             controller: None,
         };
-        // SAFETY: Uses `GetProtocol` strictly for read-only inspection so firmware drivers
-        // attached `ByDriver` (e.g., USB HID/storage/console) are never disconnected.
+        // SAFETY: `OpenProtocolAttributes::GetProtocol` does not disconnect firmware drivers
+        // attached `ByDriver` and does not acquire firmware-level exclusivity. Soundness holds
+        // because UEFI boot services execute single-threaded, this probe never uninstalls or
+        // relocates protocols (no `ConnectController`/`DisconnectController`/`ExitBootServices`),
+        // every returned `ScopedProtocol<P>` is short-lived and dropped before reopening the
+        // same `(handle, P)` pair (preventing aliased `&mut P` references), and any mutating
+        // calls (GOP blits, COM1 serial writes, and polling input queues) safely interleave
+        // with firmware console/USB drivers without mutating NVRAM or disk storage.
         unsafe { boot::open_protocol::<P>(params, OpenProtocolAttributes::GetProtocol) }
     }
 
@@ -160,42 +205,75 @@ mod uefi_app {
         (None, SmbiosSystemInfo::default())
     }
 
+    fn read_smbios_table(ep: SmbiosEntryPoint) -> (Option<SmbiosSpecVersion>, SmbiosSystemInfo) {
+        let Some(end_addr) = ep.table_address.checked_add(ep.table_length as u64) else {
+            return (Some(ep.spec), SmbiosSystemInfo::default());
+        };
+        let Ok(table_addr) = usize::try_from(ep.table_address) else {
+            return (Some(ep.spec), SmbiosSystemInfo::default());
+        };
+        if table_addr == 0
+            || ep.table_length == 0
+            || ep.table_length > MAX_SMBIOS_TABLE_LEN
+            || end_addr > usize::MAX as u64
+        {
+            return (Some(ep.spec), SmbiosSystemInfo::default());
+        }
+        // SAFETY: `ep` passed anchor and checksum validation, `table_addr` is non-null,
+        // `ep.table_length` is bounded by `MAX_SMBIOS_TABLE_LEN` (4 MiB <= `isize::MAX`), and
+        // `table_addr + ep.table_length` does not overflow `usize`. The SMBIOS structure table
+        // is firmware-owned readable memory for the lifetime of UEFI boot services.
+        let table = unsafe { slice::from_raw_parts(table_addr as *const u8, ep.table_length) };
+        (Some(ep.spec), parse_system_info(table))
+    }
+
     fn read_smbios3(ptr: *const u8) -> Option<(Option<SmbiosSpecVersion>, SmbiosSystemInfo)> {
-        // SAFETY: UEFI configuration table pointer is readable physical memory during boot services.
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: Non-null UEFI configuration table entry for SMBIOS3_GUID; inspect the 5-byte
+        // anchor before trusting any length fields or extending the header slice.
+        let anchor = unsafe { slice::from_raw_parts(ptr, 5) };
+        if anchor != b"_SM3_" {
+            return None;
+        }
+        // SAFETY: Anchor `_SM3_` matched, so the fixed 24-byte SMBIOS 3.0 entry point header
+        // is present in readable firmware memory.
         let header_probe = unsafe { slice::from_raw_parts(ptr, 24) };
         let ep_len = usize::from(header_probe[6]);
         if !(24..=64).contains(&ep_len) {
             return None;
         }
-        // SAFETY: `ep_len` is validated within `[24, 64]` per SMBIOS 3.0 entry point bounds.
+        // SAFETY: `_SM3_` anchor verified and `ep_len` is bounded within `[24, 64]`.
         let ep_bytes = unsafe { slice::from_raw_parts(ptr, ep_len) };
         let ep = parse_entry_point_30(ep_bytes).ok()?;
-        if ep.table_address == 0 || ep.table_length == 0 || ep.table_length > MAX_SMBIOS_TABLE_LEN {
-            return Some((Some(ep.spec), SmbiosSystemInfo::default()));
-        }
-        // SAFETY: Validated SMBIOS 3.0 entry point points to the firmware's read-only structure table.
-        let table =
-            unsafe { slice::from_raw_parts(ep.table_address as *const u8, ep.table_length) };
-        Some((Some(ep.spec), parse_system_info(table)))
+        Some(read_smbios_table(ep))
     }
 
     fn read_smbios21(ptr: *const u8) -> Option<(Option<SmbiosSpecVersion>, SmbiosSystemInfo)> {
-        // SAFETY: UEFI configuration table pointer is readable physical memory during boot services.
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: Non-null UEFI configuration table entry for SMBIOS_GUID; inspect the 4-byte
+        // anchor before trusting any length fields or extending the header slice.
+        let anchor = unsafe { slice::from_raw_parts(ptr, 4) };
+        if anchor != b"_SM_" {
+            return None;
+        }
+        // SAFETY: Anchor `_SM_` matched, so the fixed 31-byte SMBIOS 2.1 entry point header
+        // is present in readable firmware memory.
         let header_probe = unsafe { slice::from_raw_parts(ptr, 31) };
+        if &header_probe[16..21] != b"_DMI_" {
+            return None;
+        }
         let ep_len = usize::from(header_probe[5]);
         if !(31..=64).contains(&ep_len) {
             return None;
         }
-        // SAFETY: `ep_len` is validated within `[31, 64]` per SMBIOS 2.1 entry point bounds.
+        // SAFETY: `_SM_` and `_DMI_` anchors verified and `ep_len` is bounded within `[31, 64]`.
         let ep_bytes = unsafe { slice::from_raw_parts(ptr, ep_len) };
         let ep = parse_entry_point_21(ep_bytes).ok()?;
-        if ep.table_address == 0 || ep.table_length == 0 || ep.table_length > MAX_SMBIOS_TABLE_LEN {
-            return Some((Some(ep.spec), SmbiosSystemInfo::default()));
-        }
-        // SAFETY: Validated SMBIOS 2.1 entry point points to the firmware's read-only structure table.
-        let table =
-            unsafe { slice::from_raw_parts(ep.table_address as *const u8, ep.table_length) };
-        Some((Some(ep.spec), parse_system_info(table)))
+        Some(read_smbios_table(ep))
     }
 
     fn map_pixel_format(info: &uefi::proto::console::gop::ModeInfo) -> GopPixelFormat {
@@ -495,14 +573,15 @@ mod uefi_app {
         }
     }
 
-    fn render_all_displays(
-        gop_handles: &[Handle],
-        summary_lines: &[String],
+    fn render_displays(
+        targets: &[DisplayRenderTarget],
         event_lines: &[String],
+        verify_corners: bool,
+        blt_scratch: &mut Vec<BltPixel>,
     ) -> Vec<String> {
         let mut logs = Vec::new();
-        for (idx, &handle) in gop_handles.iter().enumerate() {
-            let Ok(mut gop) = open_protocol_get::<GraphicsOutput>(handle) else {
+        for target in targets {
+            let Ok(mut gop) = open_protocol_get::<GraphicsOutput>(target.handle) else {
                 continue;
             };
             let info = gop.current_mode_info();
@@ -510,34 +589,52 @@ mod uefi_app {
             if width == 0 || height == 0 {
                 continue;
             }
-            let canvas = render_orientation_pattern(width, height, summary_lines, event_lines);
-            let method = present_canvas(&mut gop, &canvas);
-            let verified = verify_rendered_corners(&mut gop, width, height);
-            match verified {
-                Some((ok, tl, tr, bl, br)) => logs.push(format!(
-                    "[GOP_DRAW] display #{idx:02}: rendered {width}x{height} via {method} corners_verified={ok} (TL=#{:02X}{:02X}{:02X} TR=#{:02X}{:02X}{:02X} BL=#{:02X}{:02X}{:02X} BR=#{:02X}{:02X}{:02X})",
-                    tl.r, tl.g, tl.b, tr.r, tr.g, tr.b, bl.r, bl.g, bl.b, br.r, br.g, br.b
-                )),
-                None => logs.push(format!(
-                    "[GOP_DRAW] display #{idx:02}: rendered {width}x{height} via {method} corners_verified=unavailable"
-                )),
+            let canvas =
+                render_orientation_pattern(width, height, &target.summary_lines, event_lines);
+            let method = present_canvas(&mut gop, &canvas, blt_scratch);
+            if verify_corners {
+                let verified = verify_rendered_corners(&mut gop, width, height);
+                match verified {
+                    Some((ok, tl, tr, bl, br)) => logs.push(format!(
+                        "[GOP_DRAW] display #{:02}: rendered {width}x{height} via {method} corners_verified={ok} (TL=#{:02X}{:02X}{:02X} TR=#{:02X}{:02X}{:02X} BL=#{:02X}{:02X}{:02X} BR=#{:02X}{:02X}{:02X})",
+                        target.display_index,
+                        tl.r,
+                        tl.g,
+                        tl.b,
+                        tr.r,
+                        tr.g,
+                        tr.b,
+                        bl.r,
+                        bl.g,
+                        bl.b,
+                        br.r,
+                        br.g,
+                        br.b
+                    )),
+                    None => logs.push(format!(
+                        "[GOP_DRAW] display #{:02}: rendered {width}x{height} via {method} corners_verified=unavailable",
+                        target.display_index
+                    )),
+                }
             }
         }
         logs
     }
 
-    fn present_canvas(gop: &mut GraphicsOutput, canvas: &Canvas) -> &'static str {
+    fn present_canvas(
+        gop: &mut GraphicsOutput,
+        canvas: &Canvas,
+        blt_scratch: &mut Vec<BltPixel>,
+    ) -> &'static str {
         let width = canvas.width();
         let height = canvas.height();
-        let blt_pixels: Vec<BltPixel> = canvas
-            .pixels()
-            .iter()
-            .map(|c| BltPixel::new(c.r, c.g, c.b))
-            .collect();
+        blt_scratch.clear();
+        blt_scratch.reserve(canvas.pixels().len().saturating_sub(blt_scratch.capacity()));
+        blt_scratch.extend(canvas.pixels().iter().map(|c| BltPixel::new(c.r, c.g, c.b)));
 
         if gop
             .blt(BltOp::BufferToVideo {
-                buffer: &blt_pixels,
+                buffer: blt_scratch,
                 src: BltRegion::Full,
                 dest: (0, 0),
                 dims: (width, height),
@@ -555,6 +652,9 @@ mod uefi_app {
 
         let stride = info.stride();
         let mut fb = gop.frame_buffer();
+        if fb.as_mut_ptr().is_null() {
+            return "framebuffer-null";
+        }
         let fb_size = fb.size();
         for y in 0..height {
             for x in 0..width {
@@ -564,10 +664,21 @@ mod uefi_app {
                 let Some(word) = encode_pixel(color, fmt) else {
                     continue;
                 };
-                let byte_offset = (y.saturating_mul(stride).saturating_add(x)).saturating_mul(4);
-                if byte_offset.saturating_add(4) <= fb_size {
-                    // SAFETY: `byte_offset` is 4-byte aligned and verified within `fb_size`.
-                    unsafe { fb.write_value::<u32>(byte_offset, word) };
+                let Some(byte_offset) = y
+                    .checked_mul(stride)
+                    .and_then(|row| row.checked_add(x))
+                    .and_then(|px| px.checked_mul(4))
+                else {
+                    continue;
+                };
+                let Some(end_offset) = byte_offset.checked_add(4) else {
+                    continue;
+                };
+                if end_offset <= fb_size {
+                    // SAFETY: `fb.as_mut_ptr()` was checked non-null, `[u8; 4]` has 1-byte
+                    // alignment so unaligned base addresses cannot cause UB, and
+                    // `byte_offset..end_offset` is bounds-checked within `fb_size`.
+                    unsafe { fb.write_value::<[u8; 4]>(byte_offset, word.to_le_bytes()) };
                 }
             }
         }
@@ -634,12 +745,12 @@ mod uefi_app {
 
     #[cfg(not(feature = "smoke-shutdown"))]
     fn run_interactive_loop(
-        gop_handles: &[Handle],
+        render_targets: &[DisplayRenderTarget],
         input_handles: &InputHandles,
-        summary_lines: &[String],
         mut event_ring: EventRing,
+        mut blt_scratch: Vec<BltPixel>,
     ) -> Status {
-        let headless = gop_handles.is_empty();
+        let headless = render_targets.is_empty();
         if headless {
             uefi::println!("Interactive probe active (press ESC or Q to exit cleanly).");
         } else {
@@ -667,7 +778,12 @@ mod uefi_app {
                 }
 
                 if !headless {
-                    let _ = render_all_displays(gop_handles, summary_lines, event_ring.lines());
+                    let _ = render_displays(
+                        render_targets,
+                        event_ring.lines(),
+                        false,
+                        &mut blt_scratch,
+                    );
                 }
 
                 if should_exit {
@@ -687,13 +803,16 @@ mod uefi_app {
 
     #[cfg(not(feature = "smoke-shutdown"))]
     fn poll_input_events(handles: &InputHandles, out: &mut Vec<ProbeInputEvent>) {
-        // 1. Poll non-ConIn InputEx handles first for exact device attribution.
+        // 1. Poll non-ConIn InputEx handles first for exact device attribution (bounded per tick).
         for &(idx, handle) in &handles.input_ex {
             if handle.as_ptr() == handles.con_in_ptr {
                 continue;
             }
             if let Ok(mut ex) = open_protocol_get::<InputEx>(handle) {
-                while let Ok(Some(data)) = ex.read_key() {
+                for _ in 0..MAX_KEY_EVENTS_PER_TICK {
+                    let Ok(Some(data)) = ex.read_key() else {
+                        break;
+                    };
                     out.push(ProbeInputEvent::SimpleTextInputEx {
                         handle_index: idx,
                         is_con_in: false,
@@ -705,7 +824,7 @@ mod uefi_app {
             }
         }
 
-        // 2. Poll non-ConIn SimpleTextInput handles that do not expose InputEx.
+        // 2. Poll non-ConIn SimpleTextInput handles that do not expose InputEx (bounded per tick).
         for &(idx, handle) in &handles.input {
             if handle.as_ptr() == handles.con_in_ptr
                 || handles.input_ex.iter().any(|&(_, h)| h == handle)
@@ -713,7 +832,10 @@ mod uefi_app {
                 continue;
             }
             if let Ok(mut inp) = open_protocol_get::<Input>(handle) {
-                while let Ok(Some(key)) = inp.read_key() {
+                for _ in 0..MAX_KEY_EVENTS_PER_TICK {
+                    let Ok(Some(key)) = inp.read_key() else {
+                        break;
+                    };
                     out.push(ProbeInputEvent::SimpleTextInput {
                         handle_index: idx,
                         is_con_in: false,
@@ -723,7 +845,7 @@ mod uefi_app {
             }
         }
 
-        // 3. Poll ConIn catch-all (preferring InputEx if present on ConIn handle).
+        // 3. Poll ConIn catch-all (preferring InputEx if present on ConIn handle, bounded per tick).
         let mut polled_con_in_ex = false;
         for &(idx, handle) in &handles.input_ex {
             if handle.as_ptr() != handles.con_in_ptr {
@@ -731,7 +853,10 @@ mod uefi_app {
             }
             polled_con_in_ex = true;
             if let Ok(mut ex) = open_protocol_get::<InputEx>(handle) {
-                while let Ok(Some(data)) = ex.read_key() {
+                for _ in 0..MAX_KEY_EVENTS_PER_TICK {
+                    let Ok(Some(data)) = ex.read_key() else {
+                        break;
+                    };
                     out.push(ProbeInputEvent::SimpleTextInputEx {
                         handle_index: idx,
                         is_con_in: true,
@@ -744,7 +869,10 @@ mod uefi_app {
         }
         if !polled_con_in_ex {
             system::with_stdin(|stdin| {
-                while let Ok(Some(key)) = stdin.read_key() {
+                for _ in 0..MAX_KEY_EVENTS_PER_TICK {
+                    let Ok(Some(key)) = stdin.read_key() else {
+                        break;
+                    };
                     out.push(ProbeInputEvent::SimpleTextInput {
                         handle_index: 0,
                         is_con_in: true,
@@ -754,23 +882,23 @@ mod uefi_app {
             });
         }
 
-        // 4. Poll all SimplePointer (relative mouse/trackpad) handles.
+        // 4. Poll all SimplePointer handles (single bounded read per tick to prevent hangs/OOM).
         for &(idx, handle) in &handles.pointer {
-            if let Ok(mut ptr) = open_protocol_get::<Pointer>(handle) {
-                while let Ok(Some(state)) = ptr.read_state() {
-                    out.push(ProbeInputEvent::SimplePointer {
-                        handle_index: idx,
-                        dx: state.relative_movement_x,
-                        dy: state.relative_movement_y,
-                        dz: state.relative_movement_z,
-                        left: bool::from(state.left_button),
-                        right: bool::from(state.right_button),
-                    });
-                }
+            if let Ok(mut ptr) = open_protocol_get::<Pointer>(handle)
+                && let Ok(Some(state)) = ptr.read_state()
+            {
+                out.push(ProbeInputEvent::SimplePointer {
+                    handle_index: idx,
+                    dx: state.relative_movement_x,
+                    dy: state.relative_movement_y,
+                    dz: state.relative_movement_z,
+                    left: bool::from(state.left_button),
+                    right: bool::from(state.right_button),
+                });
             }
         }
 
-        // 5. Poll all AbsolutePointer (touchscreen/tablet) handles.
+        // 5. Poll all AbsolutePointer handles (single bounded read per tick to prevent hangs/OOM).
         for &(idx, handle) in &handles.abs_pointer {
             if let Ok(mut abs) = open_protocol_get::<AbsolutePointer>(handle) {
                 let mode = *abs.mode();
@@ -778,7 +906,7 @@ mod uefi_app {
                 let max_x = mode.absolute_max_x;
                 let min_y = mode.absolute_min_y;
                 let max_y = mode.absolute_max_y;
-                while let Ok(Some(state)) = abs.read_state() {
+                if let Ok(Some(state)) = abs.read_state() {
                     out.push(ProbeInputEvent::AbsolutePointer {
                         handle_index: idx,
                         x: state.current_x,

@@ -67,7 +67,10 @@ fn resolves_display_backend_and_gamescope_diagnostics_from_env() {
         ("WAYLAND_DISPLAY", "wayland-1"),
         ("DISPLAY", ":0"),
     ]);
-    let desktop = DisplayDiagnostics::from_lookup(|k| desktop_env.get(k).map(|v| (*v).to_string()));
+    let desktop = DisplayDiagnostics::from_lookup_for_unix_desktop(
+        |k| desktop_env.get(k).map(|v| (*v).to_string()),
+        true,
+    );
     assert_eq!(desktop.expected_backend, DisplayBackend::Wayland);
     assert_eq!(desktop.session_type, "wayland");
     assert!(!desktop.gamescope_detected);
@@ -84,8 +87,10 @@ fn resolves_display_backend_and_gamescope_diagnostics_from_env() {
             "03000000de280000ff11000001000000,Steam Virtual Gamepad",
         ),
     ]);
-    let gamemode =
-        DisplayDiagnostics::from_lookup(|k| gamemode_env.get(k).map(|v| (*v).to_string()));
+    let gamemode = DisplayDiagnostics::from_lookup_for_unix_desktop(
+        |k| gamemode_env.get(k).map(|v| (*v).to_string()),
+        true,
+    );
     assert_eq!(gamemode.expected_backend, DisplayBackend::X11);
     assert!(gamemode.gamescope_detected);
     assert!(gamemode.steam_deck_env);
@@ -101,16 +106,50 @@ fn resolves_display_backend_and_gamescope_diagnostics_from_env() {
         ("ENABLE_GAMESCOPE_WSI", "1"),
         ("DISABLE_GAMESCOPE_WSI", "1"),
     ]);
-    let disabled =
-        DisplayDiagnostics::from_lookup(|k| disabled_wsi_env.get(k).map(|v| (*v).to_string()));
+    let disabled = DisplayDiagnostics::from_lookup_for_unix_desktop(
+        |k| disabled_wsi_env.get(k).map(|v| (*v).to_string()),
+        true,
+    );
     assert_eq!(
         disabled.gamescope_wsi_status,
         "disabled (DISABLE_GAMESCOPE_WSI=1)"
     );
 
-    // Forced headless or missing display servers
+    // Forced headless or missing display servers on Unix desktop
     let headless_env = HashMap::from([("GPUI_HEADLESS", "1"), ("WAYLAND_DISPLAY", "wayland-1")]);
-    let headless =
-        DisplayDiagnostics::from_lookup(|k| headless_env.get(k).map(|v| (*v).to_string()));
+    let headless = DisplayDiagnostics::from_lookup_for_unix_desktop(
+        |k| headless_env.get(k).map(|v| (*v).to_string()),
+        true,
+    );
     assert_eq!(headless.expected_backend, DisplayBackend::Headless);
+
+    let no_server = DisplayDiagnostics::from_lookup_for_unix_desktop(|_| None, true);
+    assert_eq!(no_server.expected_backend, DisplayBackend::Headless);
+
+    // Non-Unix (Windows / macOS) desktop defaults to Native unless GPUI_HEADLESS is set
+    let windows_default = DisplayDiagnostics::from_lookup_for_unix_desktop(|_| None, false);
+    assert_eq!(windows_default.expected_backend, DisplayBackend::Native);
+    let windows_with_unix_vars = DisplayDiagnostics::from_lookup_for_unix_desktop(
+        |k| desktop_env.get(k).map(|v| (*v).to_string()),
+        false,
+    );
+    assert_eq!(
+        windows_with_unix_vars.expected_backend,
+        DisplayBackend::Native
+    );
+    let windows_headless = DisplayDiagnostics::from_lookup_for_unix_desktop(
+        |k| headless_env.get(k).map(|v| (*v).to_string()),
+        false,
+    );
+    assert_eq!(windows_headless.expected_backend, DisplayBackend::Headless);
+
+    // Host-default `from_lookup` delegates to the current target OS deterministically
+    let host_desktop =
+        DisplayDiagnostics::from_lookup(|k| desktop_env.get(k).map(|v| (*v).to_string()));
+    let expected_host_backend = if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+        DisplayBackend::Wayland
+    } else {
+        DisplayBackend::Native
+    };
+    assert_eq!(host_desktop.expected_backend, expected_host_backend);
 }

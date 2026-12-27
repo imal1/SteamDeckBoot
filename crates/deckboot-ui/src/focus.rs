@@ -43,6 +43,7 @@ pub enum SemanticAction {
     Confirm,
     Back,
     SelectIndex(usize),
+    ActivateIndex(usize),
 }
 
 impl SemanticAction {
@@ -57,6 +58,7 @@ impl SemanticAction {
             Self::Confirm => "Confirm",
             Self::Back => "Back",
             Self::SelectIndex(_) => "SelectIndex",
+            Self::ActivateIndex(_) => "ActivateIndex",
         }
     }
 }
@@ -279,22 +281,23 @@ impl FocusState {
                     FocusEffect::FocusMoved { from, to: target }
                 }
             }
-            SemanticAction::Confirm => match self.items[from].kind {
-                FocusItemKind::BootTarget { .. } | FocusItemKind::FirmwareSetup => {
-                    self.confirmed_index = Some(from);
-                    FocusEffect::Confirmed { index: from }
+            SemanticAction::ActivateIndex(target) => {
+                if target >= self.items.len() {
+                    FocusEffect::Unchanged
+                } else {
+                    self.focused_index = target;
+                    if let Some(early) = self.activate_focused(event.source, event.action) {
+                        return early;
+                    }
+                    self.confirm_effect_for_focused()
                 }
-                FocusItemKind::Control(ControlActionKind::ClearLog) => {
-                    self.confirmed_index = None;
-                    self.source_counts = [0; 4];
-                    self.event_log.clear();
-                    self.last_source = Some(event.source);
-                    self.last_action = Some(event.action);
-                    self.status_message = "Event log and input counters cleared".to_string();
-                    return FocusEffect::LogCleared;
+            }
+            SemanticAction::Confirm => {
+                if let Some(early) = self.activate_focused(event.source, event.action) {
+                    return early;
                 }
-                FocusItemKind::Control(ControlActionKind::Exit) => FocusEffect::ExitRequested,
-            },
+                self.confirm_effect_for_focused()
+            }
             SemanticAction::Back => {
                 if let Some(index) = self.confirmed_index.take() {
                     FocusEffect::ConfirmationDismissed { index }
@@ -330,6 +333,38 @@ impl FocusState {
         self.event_log.push_back(entry);
 
         effect
+    }
+
+    fn activate_focused(
+        &mut self,
+        source: InputSource,
+        action: SemanticAction,
+    ) -> Option<FocusEffect> {
+        if matches!(
+            self.items[self.focused_index].kind,
+            FocusItemKind::Control(ControlActionKind::ClearLog)
+        ) {
+            self.confirmed_index = None;
+            self.source_counts = [0; 4];
+            self.event_log.clear();
+            self.last_source = Some(source);
+            self.last_action = Some(action);
+            self.status_message = "Event log and input counters cleared".to_string();
+            return Some(FocusEffect::LogCleared);
+        }
+        None
+    }
+
+    fn confirm_effect_for_focused(&mut self) -> FocusEffect {
+        let index = self.focused_index;
+        match self.items[index].kind {
+            FocusItemKind::BootTarget { .. } | FocusItemKind::FirmwareSetup => {
+                self.confirmed_index = Some(index);
+                FocusEffect::Confirmed { index }
+            }
+            FocusItemKind::Control(ControlActionKind::Exit) => FocusEffect::ExitRequested,
+            FocusItemKind::Control(ControlActionKind::ClearLog) => FocusEffect::LogCleared,
+        }
     }
 
     fn describe_effect(&self, effect: FocusEffect) -> String {
