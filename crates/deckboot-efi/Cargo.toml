@@ -1,0 +1,23 @@
+[package]
+name = "deckboot-efi"
+description = "DeckBoot UEFI Boot Manager executable"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "deckboot"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+default = []
+smoke-shutdown = []
+
+[dependencies]
+boot-config.workspace = true
+uefi.workspace = true
+
+[lints]
+workspace = true

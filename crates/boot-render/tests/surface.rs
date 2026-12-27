@@ -1,0 +1,38 @@
+use boot_render::{FrameSurface, RgbaColor};
+
+#[test]
+fn allocates_zeroed_rgba8888_surface_with_expected_byte_length() {
+    let surface = FrameSurface::try_new(4, 3).expect("4x3 surface should allocate");
+    assert_eq!(surface.width(), 4);
+    assert_eq!(surface.height(), 3);
+    assert_eq!(surface.pixels().len(), 4 * 3 * 4);
+    assert_eq!(surface.pixel_at(0, 0), Some(RgbaColor::new(0, 0, 0, 0)));
+    assert_eq!(surface.pixel_at(3, 2), Some(RgbaColor::new(0, 0, 0, 0)));
+    assert_eq!(surface.pixel_at(4, 0), None);
+    assert_eq!(surface.pixel_at(0, 3), None);
+}
+
+#[test]
+fn rejects_zero_or_overflowing_surface_dimensions() {
+    assert!(FrameSurface::try_new(0, 10).is_none());
+    assert!(FrameSurface::try_new(10, 0).is_none());
+    assert!(FrameSurface::try_new(u32::MAX, u32::MAX).is_none());
+}
+
+#[test]
+fn clear_fills_every_pixel_in_rgba_byte_order() {
+    let mut surface = FrameSurface::try_new(2, 2).expect("2x2 surface should allocate");
+    let slate = RgbaColor::new(0x12, 0x34, 0x56, 0xFF);
+    surface.clear(slate);
+
+    assert_eq!(
+        surface.pixels(),
+        &[
+            0x12, 0x34, 0x56, 0xFF, // (0, 0)
+            0x12, 0x34, 0x56, 0xFF, // (1, 0)
+            0x12, 0x34, 0x56, 0xFF, // (0, 1)
+            0x12, 0x34, 0x56, 0xFF, // (1, 1)
+        ]
+    );
+    assert_eq!(surface.pixel_at(1, 1), Some(slate));
+}

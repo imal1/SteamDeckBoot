@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+
+SKIP_QEMU="0"
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/verify.sh [--skip-qemu]
+
+Runs the full DeckBoot dual-target verification baseline:
+  1. Formatting check (cargo fmt --all -- --check)
+  2. Host build, clippy (-D warnings), and unit/integration tests
+  3. UEFI (x86_64-unknown-uefi) build & clippy (-D warnings) across
+     boot-config, boot-render, deckboot-efi, and uefi-probe
+  4. QEMU/OVMF cold-boot smoke tests for deckboot-efi and uefi-probe
+
+Options:
+  --skip-qemu   Skip step 4 (QEMU/OVMF smoke tests)
+  -h, --help    Show this help message
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --skip-qemu)
+      SKIP_QEMU="1"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "verify: unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+UEFI_CRATES=(
+  -p boot-config
+  -p boot-render
+  -p deckboot-efi
+  -p uefi-probe
+)
+
+cd "$REPO_ROOT"
+
+echo "==> [1/4] Checking Rust formatting"
+cargo fmt --all -- --check
+
+echo "==> [2/4] Building, linting, and testing host crates"
+cargo clippy --all-targets -- -D warnings
+cargo build
+cargo test
+
+echo "==> [3/4] Building and linting UEFI (x86_64-unknown-uefi) crates"
+cargo clippy --target x86_64-unknown-uefi "${UEFI_CRATES[@]}" -- -D warnings
+cargo clippy --target x86_64-unknown-uefi "${UEFI_CRATES[@]}" --all-features -- -D warnings
+cargo build --target x86_64-unknown-uefi "${UEFI_CRATES[@]}"
+
+if [ "$SKIP_QEMU" = "1" ]; then
+  echo "==> [4/4] Skipping QEMU/OVMF smoke tests (--skip-qemu)"
+else
+  echo "==> [4/4] Running QEMU/OVMF cold-boot smoke tests"
+  "${SCRIPT_DIR}/smoke-qemu.sh" --package deckboot-efi
+  "${SCRIPT_DIR}/smoke-qemu.sh" --package uefi-probe
+fi
+
+echo "==> DeckBoot verification passed."

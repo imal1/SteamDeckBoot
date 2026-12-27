@@ -1,0 +1,9 @@
+[package]
+name = "boot-config"
+description = "DeckBoot no_std + alloc configuration, identity, and state model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

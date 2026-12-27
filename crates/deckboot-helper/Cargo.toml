@@ -1,0 +1,12 @@
+[package]
+name = "deckboot-helper"
+description = "DeckBoot Privileged Helper and Boot Guard host binary"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+boot-config.workspace = true
+
+[lints]
+workspace = true
