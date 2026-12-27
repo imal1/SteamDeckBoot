@@ -1,3 +1,8 @@
+pub mod app;
+pub mod focus;
+pub mod gamepad;
+pub mod runtime;
+
 use boot_config::{VERSION, component_banner};
 use boot_render::FrameSurface;
 
