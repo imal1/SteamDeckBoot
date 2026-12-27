@@ -1,0 +1,13 @@
+[package]
+name = "deckboot-ui"
+description = "DeckBoot Companion Manager host UI application"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+boot-config.workspace = true
+boot-render.workspace = true
+
+[lints]
+workspace = true

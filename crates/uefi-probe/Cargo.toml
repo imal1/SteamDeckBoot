@@ -1,0 +1,23 @@
+[package]
+name = "uefi-probe"
+description = "DeckBoot read-only UEFI hardware protocol and panel orientation probe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "uefi-probe"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+default = []
+smoke-shutdown = []
+
+[dependencies]
+boot-config.workspace = true
+uefi.workspace = true
+
+[lints]
+workspace = true
