@@ -11,12 +11,23 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "render-bench"
+path = "src/bin/render_bench.rs"
+required-features = ["render-bench"]
+test = false
+bench = false
+
 [features]
 default = []
 smoke-shutdown = []
+render-bench = ["dep:boot-render"]
+bench-tiny-skia = ["render-bench", "boot-render/backend-tiny-skia"]
+bench-vello-cpu = ["render-bench", "boot-render/backend-vello-cpu"]
 
 [dependencies]
 boot-config.workspace = true
+boot-render = { workspace = true, default-features = false, optional = true }
 uefi.workspace = true
 
 [lints]
