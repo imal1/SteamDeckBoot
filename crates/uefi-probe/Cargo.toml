@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[lib]
+name = "uefi_probe"
+path = "src/lib.rs"
+
 [[bin]]
 name = "uefi-probe"
 path = "src/main.rs"
@@ -17,6 +21,8 @@ smoke-shutdown = []
 
 [dependencies]
 boot-config.workspace = true
+
+[target.'cfg(target_os = "uefi")'.dependencies]
 uefi.workspace = true
 
 [lints]
