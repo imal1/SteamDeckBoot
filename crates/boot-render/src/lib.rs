@@ -2,8 +2,22 @@
 
 extern crate alloc;
 
+#[cfg(feature = "backend-tiny-skia")]
+mod backend_tiny_skia;
+#[cfg(feature = "backend-vello-cpu")]
+mod backend_vello_cpu;
+#[cfg(any(feature = "backend-tiny-skia", feature = "backend-vello-cpu"))]
+mod painter;
+mod scene;
+mod sha256;
+
 use alloc::vec;
 use alloc::vec::Vec;
+
+pub use scene::{
+    BootMenuScene, BootTargetItem, BootTargetKind, DEFAULT_HEIGHT, DEFAULT_WIDTH, DirtyRect,
+};
+pub use sha256::{sha256_bytes, sha256_hex};
 
 /// Four-channel 8-bit RGBA color used by the Shared Render Core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +82,30 @@ impl FrameSurface {
         &self.pixels
     }
 
+    #[must_use]
+    pub fn pixels_mut(&mut self) -> &mut [u8] {
+        &mut self.pixels
+    }
+
+    /// Computes the SHA-256 digest over the raw RGBA8888 pixel bytes.
+    #[must_use]
+    pub fn sha256(&self) -> [u8; 32] {
+        sha256_bytes(&self.pixels)
+    }
+
+    /// Exports tightly packed 24-bit RGB bytes (3 bytes/pixel, row-major) for
+    /// PPM/screenshot verification.
+    #[must_use]
+    pub fn to_rgb24(&self) -> Vec<u8> {
+        let mut rgb = Vec::with_capacity((self.pixels.len() / 4) * 3);
+        for px in self.pixels.as_chunks::<4>().0 {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+        }
+        rgb
+    }
+
     /// Fills every pixel in the surface with `color`.
     pub fn clear(&mut self, color: RgbaColor) {
         self.pixels
@@ -92,4 +130,144 @@ impl FrameSurface {
             self.pixels[offset + 3],
         ))
     }
+}
+
+/// Converts one RGBA8888 pixel into UEFI GOP `PixelFormat::Bgr` byte order (`[B, G, R, 0]`).
+#[must_use]
+pub const fn rgba_to_bgrx_bytes(rgba: [u8; 4]) -> [u8; 4] {
+    [rgba[2], rgba[1], rgba[0], 0]
+}
+
+/// Converts one RGBA8888 pixel into UEFI GOP `PixelFormat::Rgb` byte order (`[R, G, B, 0]`).
+#[must_use]
+pub const fn rgba_to_rgbx_bytes(rgba: [u8; 4]) -> [u8; 4] {
+    [rgba[0], rgba[1], rgba[2], 0]
+}
+
+/// Candidate 2D CPU rasterization backends evaluated for the Shared Render Core.
+#[cfg(any(feature = "backend-tiny-skia", feature = "backend-vello-cpu"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderBackend {
+    #[cfg(feature = "backend-tiny-skia")]
+    TinySkia,
+    #[cfg(feature = "backend-vello-cpu")]
+    VelloCpu,
+}
+
+#[cfg(any(feature = "backend-tiny-skia", feature = "backend-vello-cpu"))]
+impl RenderBackend {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            #[cfg(feature = "backend-tiny-skia")]
+            Self::TinySkia => "tiny-skia",
+            #[cfg(feature = "backend-vello-cpu")]
+            Self::VelloCpu => "vello_cpu",
+        }
+    }
+}
+
+/// Errors returned by Shared Render Core scene rendering APIs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderError {
+    SurfaceSizeMismatch,
+    SelectedIndexOutOfBounds,
+    BackendAllocationFailed,
+}
+
+#[cfg(any(feature = "backend-tiny-skia", feature = "backend-vello-cpu"))]
+fn validate_scene_and_surface(
+    scene: &BootMenuScene,
+    surface: &FrameSurface,
+) -> Result<(), RenderError> {
+    if scene.width != surface.width() || scene.height != surface.height() {
+        return Err(RenderError::SurfaceSizeMismatch);
+    }
+    if !scene.targets.is_empty() && scene.selected_index >= scene.targets.len() {
+        return Err(RenderError::SelectedIndexOutOfBounds);
+    }
+    Ok(())
+}
+
+/// Locked production 2D rasterization backend selected by ADR-0004 after
+/// Milestone 0 UEFI + host benchmarking.
+#[cfg(feature = "backend-tiny-skia")]
+pub const LOCKED_BACKEND: RenderBackend = RenderBackend::TinySkia;
+
+/// Renders the entire `BootMenuScene` using the ADR-0004 locked default backend.
+#[cfg(feature = "backend-tiny-skia")]
+pub fn render_boot_menu(
+    scene: &BootMenuScene,
+    surface: &mut FrameSurface,
+) -> Result<(), RenderError> {
+    render_scene(LOCKED_BACKEND, scene, surface)
+}
+
+/// Incrementally redraws only the Boot Target card dirty regions affected by
+/// changing selection from `prev_selected` to `scene.selected_index`, using the
+/// ADR-0004 locked default backend.
+#[cfg(feature = "backend-tiny-skia")]
+pub fn render_boot_menu_selection_change(
+    scene: &BootMenuScene,
+    prev_selected: usize,
+    surface: &mut FrameSurface,
+) -> Result<Vec<DirtyRect>, RenderError> {
+    render_selection_change(LOCKED_BACKEND, scene, prev_selected, surface)
+}
+
+/// Renders the entire `BootMenuScene` into `surface` using the chosen backend.
+#[cfg(any(feature = "backend-tiny-skia", feature = "backend-vello-cpu"))]
+pub fn render_scene(
+    backend: RenderBackend,
+    scene: &BootMenuScene,
+    surface: &mut FrameSurface,
+) -> Result<(), RenderError> {
+    validate_scene_and_surface(scene, surface)?;
+    match backend {
+        #[cfg(feature = "backend-tiny-skia")]
+        RenderBackend::TinySkia => backend_tiny_skia::render_full(scene, surface),
+        #[cfg(feature = "backend-vello-cpu")]
+        RenderBackend::VelloCpu => backend_vello_cpu::render_full(scene, surface),
+    }
+}
+
+/// Incrementally redraws only the Boot Target card dirty regions affected by
+/// changing selection from `prev_selected` to `scene.selected_index`.
+#[cfg(any(feature = "backend-tiny-skia", feature = "backend-vello-cpu"))]
+pub fn render_selection_change(
+    backend: RenderBackend,
+    scene: &BootMenuScene,
+    prev_selected: usize,
+    surface: &mut FrameSurface,
+) -> Result<Vec<DirtyRect>, RenderError> {
+    validate_scene_and_surface(scene, surface)?;
+    if !scene.targets.is_empty() && prev_selected >= scene.targets.len() {
+        return Err(RenderError::SelectedIndexOutOfBounds);
+    }
+
+    if scene.targets.is_empty() || prev_selected == scene.selected_index {
+        return Ok(Vec::new());
+    }
+
+    let mut updates = Vec::with_capacity(2);
+    for card_index in [prev_selected, scene.selected_index] {
+        if let Some(dirty) = scene.card_dirty_rect(card_index) {
+            updates.push((card_index, dirty));
+        }
+    }
+
+    match backend {
+        #[cfg(feature = "backend-tiny-skia")]
+        RenderBackend::TinySkia => {
+            backend_tiny_skia::render_cards_dirty_rects(scene, &updates, surface)?;
+        }
+        #[cfg(feature = "backend-vello-cpu")]
+        RenderBackend::VelloCpu => {
+            for &(card_index, dirty) in &updates {
+                backend_vello_cpu::render_card_dirty_rect(scene, card_index, dirty, surface)?;
+            }
+        }
+    }
+
+    Ok(updates.into_iter().map(|(_, dirty)| dirty).collect())
 }

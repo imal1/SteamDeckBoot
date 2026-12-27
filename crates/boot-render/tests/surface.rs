@@ -1,4 +1,21 @@
-use boot_render::{FrameSurface, RgbaColor};
+use boot_render::{FrameSurface, RgbaColor, rgba_to_bgrx_bytes, rgba_to_rgbx_bytes};
+
+#[test]
+fn converts_rgba_pixels_to_gop_bgrx_rgbx_and_rgb24_without_channel_swap() {
+    let px = RgbaColor::new(0x11, 0x22, 0x33, 0xFF);
+    assert_eq!(
+        rgba_to_bgrx_bytes(px.to_rgba_bytes()),
+        [0x33, 0x22, 0x11, 0x00]
+    );
+    assert_eq!(
+        rgba_to_rgbx_bytes(px.to_rgba_bytes()),
+        [0x11, 0x22, 0x33, 0x00]
+    );
+
+    let mut surface = FrameSurface::try_new(2, 1).expect("2x1 surface should allocate");
+    surface.clear(px);
+    assert_eq!(surface.to_rgb24(), vec![0x11, 0x22, 0x33, 0x11, 0x22, 0x33]);
+}
 
 #[test]
 fn allocates_zeroed_rgba8888_surface_with_expected_byte_length() {
