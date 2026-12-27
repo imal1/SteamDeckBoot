@@ -9,8 +9,8 @@ use crate::edid::EdidSummary;
 use crate::orientation::GopModeSummary;
 use crate::smbios::{SmbiosSpecVersion, SmbiosSystemInfo, classify_hardware_profile};
 use crate::usb::{
-    UsbInterfaceInfo, classify_usb_interface, format_usb_interface_line, is_hid_interface,
-    is_valve_device,
+    UsbInterfaceInfo, classify_usb_interface, format_usb_endpoints, format_usb_interface_line,
+    is_hid_interface, is_valve_device,
 };
 
 /// Collected GOP display metadata for a single `EFI_GRAPHICS_OUTPUT_PROTOCOL` handle.
@@ -178,9 +178,21 @@ pub fn format_serial_report(report: &ProbeReport) -> String {
     out
 }
 
-/// Formats compact summary lines for the on-screen GOP diagnostic center panel.
+/// Formats compact summary lines for the on-screen GOP diagnostic center panel
+/// targeting the primary display (`#00`).
 #[must_use]
 pub fn format_screen_summary_lines(report: &ProbeReport) -> Vec<String> {
+    format_screen_summary_lines_for_display(report, 0)
+}
+
+/// Formats summary lines for a specific display index (`0..report.displays.len()`),
+/// including its active mode, EDID, full wrapped GOP mode list, and compact USB
+/// endpoint descriptors.
+#[must_use]
+pub fn format_screen_summary_lines_for_display(
+    report: &ProbeReport,
+    display_index: usize,
+) -> Vec<String> {
     let mut lines = Vec::new();
     lines.push(format!(
         "{} | READ-ONLY (0 NVRAM / 0 ESP writes)",
@@ -193,10 +205,18 @@ pub fn format_screen_summary_lines(report: &ProbeReport) -> Vec<String> {
     let profile = classify_hardware_profile(&report.smbios).as_str();
     lines.push(format!("SMBIOS: {mfg} / {prod} (ver {ver}) [{profile}]"));
 
-    if let Some(disp) = report.displays.first() {
+    let selected_display = report
+        .displays
+        .get(display_index)
+        .map(|disp| (display_index, disp))
+        .or_else(|| report.displays.first().map(|disp| (0, disp)));
+
+    if let Some((pos, disp)) = selected_display {
         let act = disp.active_mode;
         let mut gop_line = format!(
-            "GOP #00 ({} disp): ACTIVE {}x{} stride={} fmt={}",
+            "GOP #{:02} ({}/{}) ACTIVE {}x{} stride={} fmt={}",
+            disp.handle_index,
+            pos + 1,
             report.displays.len(),
             act.width,
             act.height,
@@ -210,26 +230,20 @@ pub fn format_screen_summary_lines(report: &ProbeReport) -> Vec<String> {
                 edid.manufacturer_str(),
                 edid.product_code
             );
+            if let Some((pw, ph)) = edid.preferred_resolution {
+                let _ = write!(gop_line, "({pw}x{ph})");
+            }
         }
         lines.push(gop_line);
 
-        // Compact mode list (up to 3 rows; summarize remaining modes cleanly).
+        // Pack all GOP modes cleanly across wrapped lines without truncating modes.
         let mut mode_line = String::from("GOP Modes:");
-        let mut mode_lines_emitted = 0usize;
-        let total_modes = disp.modes.len();
-        for (i, m) in disp.modes.iter().enumerate() {
+        for m in &disp.modes {
             let star = if m.is_active { "*" } else { "" };
             let entry = format!(" {}{}:{}x{}", star, m.index, m.width, m.height);
-            if mode_line.len() + entry.len() > 74 {
-                if mode_lines_emitted < 2 {
-                    lines.push(mode_line);
-                    mode_lines_emitted += 1;
-                    mode_line = String::from("          ");
-                } else {
-                    let remaining = total_modes - i;
-                    let _ = write!(mode_line, " (+{remaining} more)");
-                    break;
-                }
+            if mode_line.len() > 10 && mode_line.len() + entry.len() > 74 {
+                lines.push(mode_line);
+                mode_line = String::from("          ");
             }
             mode_line.push_str(&entry);
         }
@@ -274,20 +288,30 @@ pub fn format_screen_summary_lines(report: &ProbeReport) -> Vec<String> {
     }
     for iface in prioritized.into_iter().take(6) {
         let tag = classify_usb_interface(iface).label();
+        let endpoints = format_usb_endpoints(&iface.endpoints);
         let name = iface
             .product
             .as_deref()
             .or(iface.manufacturer.as_deref())
             .unwrap_or("");
-        lines.push(format!(
-            "  [{tag}] {:04X}:{:04X} if={} {:02X}/{:02X}/{:02X} {name}",
+        let mut usb_line = format!(
+            "  [{tag}] {:04X}:{:04X} if={} {:02X}/{:02X}/{:02X}",
             iface.vendor_id,
             iface.product_id,
             iface.interface_number,
             iface.interface_class,
             iface.interface_subclass,
             iface.interface_protocol,
-        ));
+        );
+        if !endpoints.is_empty() {
+            usb_line.push(' ');
+            usb_line.push_str(&endpoints);
+        }
+        if !name.is_empty() {
+            usb_line.push(' ');
+            usb_line.push_str(name);
+        }
+        lines.push(usb_line);
     }
 
     lines

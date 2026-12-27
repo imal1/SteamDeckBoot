@@ -196,6 +196,64 @@ fn vello_cpu_satisfies_full_partial_and_validation_contracts() {
     assert_validation_contract(RenderBackend::VelloCpu);
 }
 
+fn assert_partial_redraw_matches_full_at_resolutions(backend: RenderBackend) {
+    let base_targets = BootMenuScene::milestone0_benchmark().targets;
+    for (width, height) in [(1280u32, 800u32), (1920, 1080), (800, 1280), (640, 480)] {
+        let initial = BootMenuScene::new(width, height, base_targets.clone(), 0, Some(5));
+        let mut next = initial.clone();
+        next.selected_index = 1;
+
+        // Adjacent card dirty rects must stay non-overlapping and in bounds.
+        let rects: Vec<_> = (0..initial.targets.len())
+            .map(|idx| {
+                initial
+                    .card_dirty_rect(idx)
+                    .expect("card dirty rect exists")
+            })
+            .collect();
+        for pair in rects.windows(2) {
+            assert!(
+                pair[0].y + pair[0].height <= pair[1].y,
+                "{} {width}x{height}: card dirty rects overlapped: {:?} vs {:?}",
+                backend.name(),
+                pair[0],
+                pair[1]
+            );
+        }
+
+        let mut partial_surface =
+            FrameSurface::try_new(width, height).expect("surface should allocate");
+        render_scene(backend, &initial, &mut partial_surface)
+            .expect("initial full render should succeed");
+        render_selection_change(backend, &next, 0, &mut partial_surface)
+            .expect("partial selection redraw should succeed");
+
+        let mut full_surface =
+            FrameSurface::try_new(width, height).expect("surface should allocate");
+        render_scene(backend, &next, &mut full_surface)
+            .expect("full render of next state should succeed");
+
+        assert_eq!(
+            partial_surface.pixels(),
+            full_surface.pixels(),
+            "{} {width}x{height}: partial redraw must match full render byte-for-byte",
+            backend.name()
+        );
+    }
+}
+
+#[cfg(feature = "backend-tiny-skia")]
+#[test]
+fn tiny_skia_partial_redraw_matches_full_across_resolutions() {
+    assert_partial_redraw_matches_full_at_resolutions(RenderBackend::TinySkia);
+}
+
+#[cfg(feature = "backend-vello-cpu")]
+#[test]
+fn vello_cpu_partial_redraw_matches_full_across_resolutions() {
+    assert_partial_redraw_matches_full_at_resolutions(RenderBackend::VelloCpu);
+}
+
 #[cfg(all(feature = "backend-tiny-skia", feature = "backend-vello-cpu"))]
 #[test]
 fn tiny_skia_and_vello_cpu_render_visually_equivalent_boot_menu() {

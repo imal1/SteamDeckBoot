@@ -1,5 +1,7 @@
 use crate::RgbaColor;
-use crate::scene::{BootMenuScene, BootTargetItem, BootTargetKind, DEFAULT_HEIGHT, DEFAULT_WIDTH};
+use crate::scene::{
+    BootMenuScene, BootTargetItem, BootTargetKind, CARD_HALO_EXPAND, DEFAULT_HEIGHT, DEFAULT_WIDTH,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PointF {
@@ -280,10 +282,10 @@ pub(crate) fn paint_card(painter: &mut impl VectorPainter, scene: &BootMenuScene
     let card_rect = RectF::new(layout.x, layout.y, layout.width, layout.height);
 
     if selected {
-        // Multi-layer anti-aliased selection highlight halo within CARD_DIRTY_MARGIN (6px)
+        // Multi-layer anti-aliased selection highlight halo bounded by CARD_HALO_EXPAND * s
         painter.fill_rounded_rect(
-            card_rect.expand(4.0 * s),
-            layout.radius + 4.0 * s,
+            card_rect.expand(CARD_HALO_EXPAND * s),
+            layout.radius + CARD_HALO_EXPAND * s,
             RgbaColor::new(72, 168, 255, 34),
         );
         painter.fill_rounded_rect(

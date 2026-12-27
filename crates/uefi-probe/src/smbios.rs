@@ -99,7 +99,10 @@ pub fn parse_entry_point_21(bytes: &[u8]) -> Result<SmbiosEntryPoint, SmbiosErro
     if ep_len < 31 || ep_len > bytes.len() {
         return Err(SmbiosError::InvalidLength);
     }
-    if checksum(&bytes[..ep_len]) != 0 {
+    if &bytes[16..21] != b"_DMI_" {
+        return Err(SmbiosError::InvalidAnchor);
+    }
+    if checksum(&bytes[..ep_len]) != 0 || checksum(&bytes[16..31]) != 0 {
         return Err(SmbiosError::InvalidChecksum);
     }
 
@@ -160,21 +163,21 @@ pub fn classify_hardware_profile(info: &SmbiosSystemInfo) -> HardwareProfileHint
     let product = info.product_name.as_deref().unwrap_or("");
     let board = info.board_product.as_deref().unwrap_or("");
 
-    if eq_ignore_ascii_case_contains(manufacturer, "valve") {
-        if eq_ignore_ascii_case_contains(product, "galileo")
-            || eq_ignore_ascii_case_contains(board, "galileo")
+    if contains_ascii_case_insensitive(manufacturer, "valve") {
+        if contains_ascii_case_insensitive(product, "galileo")
+            || contains_ascii_case_insensitive(board, "galileo")
         {
             return HardwareProfileHint::SteamDeckOled;
         }
-        if eq_ignore_ascii_case_contains(product, "jupiter")
-            || eq_ignore_ascii_case_contains(board, "jupiter")
+        if contains_ascii_case_insensitive(product, "jupiter")
+            || contains_ascii_case_insensitive(board, "jupiter")
         {
             return HardwareProfileHint::SteamDeckLcd;
         }
     }
 
-    if eq_ignore_ascii_case_contains(manufacturer, "qemu")
-        || eq_ignore_ascii_case_contains(product, "qemu")
+    if contains_ascii_case_insensitive(manufacturer, "qemu")
+        || contains_ascii_case_insensitive(product, "qemu")
     {
         return HardwareProfileHint::Qemu;
     }
@@ -234,7 +237,7 @@ fn read_smbios_string(string_area: &[u8], index: u8) -> Option<String> {
     None
 }
 
-fn eq_ignore_ascii_case_contains(haystack: &str, needle: &str) -> bool {
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() || haystack.len() < needle.len() {
         return false;
     }

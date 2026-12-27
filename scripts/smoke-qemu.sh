@@ -36,29 +36,43 @@ PROFILE="debug"
 TIMEOUT_SECS="20"
 USE_SMOKE_FEATURE="1"
 
+require_opt_arg() {
+  if [ "$#" -lt 2 ]; then
+    echo "smoke-qemu: missing value for $1" >&2
+    usage >&2
+    exit 2
+  fi
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --package)
+      require_opt_arg "$@"
       PACKAGE="$2"
       shift 2
       ;;
     --bin)
+      require_opt_arg "$@"
       BIN_NAME="$2"
       shift 2
       ;;
     --efi)
+      require_opt_arg "$@"
       EFI_PATH="$2"
       shift 2
       ;;
     --expect)
+      require_opt_arg "$@"
       EXPECT="$2"
       shift 2
       ;;
     --profile)
+      require_opt_arg "$@"
       PROFILE="$2"
       shift 2
       ;;
     --timeout)
+      require_opt_arg "$@"
       TIMEOUT_SECS="$2"
       shift 2
       ;;
@@ -274,5 +288,5 @@ if ! grep -aFq -- "$EXPECT" "$SERIAL_LOG"; then
   exit 1
 fi
 
-MATCHED_LINE="$(tr -d '\000\r' <"${SERIAL_LOG}" | grep -aF -- "$EXPECT" | head -n 1)"
+MATCHED_LINE="$(tr -d '\000\r' <"${SERIAL_LOG}" | awk -v pat="$EXPECT" '!found && index($0, pat) { print; found = 1 }')"
 echo "smoke-qemu: PASS (${BIN_NAME}.efi -> ${MATCHED_LINE})"

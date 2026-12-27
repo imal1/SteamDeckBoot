@@ -326,3 +326,74 @@ fn maps_keyboard_navigation_confirm_back_and_quit_keys() {
     assert_eq!(map_key_to_command("Q"), Some(KeyCommand::Quit));
     assert_eq!(map_key_to_command("tab"), None);
 }
+
+#[test]
+fn activate_index_focuses_and_confirms_in_one_event_without_double_counting() {
+    let mut state = FocusState::new_poc_default();
+
+    // Clicking an unfocused Boot Target card focuses and confirms in a single event (+1 count).
+    assert_eq!(
+        state.apply(InputEvent::new(
+            InputSource::Pointer,
+            SemanticAction::ActivateIndex(1),
+            "Tap/Click Windows 11"
+        )),
+        FocusEffect::Confirmed { index: 1 }
+    );
+    assert_eq!(state.focused_index(), 1);
+    assert_eq!(state.confirmed_index(), Some(1));
+    assert_eq!(state.source_count(InputSource::Pointer), 1);
+    assert_eq!(state.event_log().len(), 1);
+    assert_eq!(
+        state.event_log().back().map(|e| e.action),
+        Some(SemanticAction::ActivateIndex(1))
+    );
+
+    // Clicking the already-focused card again emits one clean confirmation event (count -> 2).
+    assert_eq!(
+        state.apply(InputEvent::new(
+            InputSource::Pointer,
+            SemanticAction::ActivateIndex(1),
+            "Tap/Click Windows 11"
+        )),
+        FocusEffect::Confirmed { index: 1 }
+    );
+    assert_eq!(state.source_count(InputSource::Pointer), 2);
+    assert_eq!(state.event_log().len(), 2);
+
+    // Out-of-bounds ActivateIndex is safely ignored.
+    assert_eq!(
+        state.apply(InputEvent::new(
+            InputSource::Pointer,
+            SemanticAction::ActivateIndex(99),
+            "Out of bounds"
+        )),
+        FocusEffect::Unchanged
+    );
+    assert_eq!(state.focused_index(), 1);
+
+    // ActivateIndex on ClearLog focuses and clears cleanly in one event.
+    assert_eq!(
+        state.apply(InputEvent::new(
+            InputSource::Pointer,
+            SemanticAction::ActivateIndex(3),
+            "Tap/Click Clear Event Log"
+        )),
+        FocusEffect::LogCleared
+    );
+    assert_eq!(state.focused_index(), 3);
+    assert_eq!(state.source_count(InputSource::Pointer), 0);
+    assert!(state.event_log().is_empty());
+
+    // ActivateIndex on Exit focuses and requests exit cleanly in one event.
+    assert_eq!(
+        state.apply(InputEvent::new(
+            InputSource::Pointer,
+            SemanticAction::ActivateIndex(4),
+            "Tap/Click Exit PoC"
+        )),
+        FocusEffect::ExitRequested
+    );
+    assert_eq!(state.focused_index(), 4);
+    assert_eq!(state.source_count(InputSource::Pointer), 1);
+}

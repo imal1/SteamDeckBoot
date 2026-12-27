@@ -109,6 +109,42 @@ fn parses_valid_smbios_21_entry_point_and_rejects_bad_anchor() {
 }
 
 #[test]
+fn rejects_smbios_21_invalid_dmi_intermediate_anchor_and_checksum() {
+    let valid = build_smbios21_entry_point(2, 8, 2048, 0x000F_1234);
+
+    // Corrupt `_DMI_` intermediate anchor while preserving main checksum (bytes 0..31).
+    let mut bad_dmi = valid;
+    let delta = b'X'.wrapping_sub(bad_dmi[16]);
+    bad_dmi[16] = b'X';
+    bad_dmi[4] = bad_dmi[4].wrapping_sub(delta);
+    assert_eq!(
+        bad_dmi.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)),
+        0,
+        "test precondition: main checksum remains 0"
+    );
+    assert_eq!(
+        parse_entry_point_21(&bad_dmi),
+        Err(SmbiosError::InvalidAnchor)
+    );
+
+    // Corrupt intermediate checksum (bytes 16..31) while keeping main checksum == 0.
+    let mut bad_inter_checksum = valid;
+    bad_inter_checksum[21] = bad_inter_checksum[21].wrapping_add(1);
+    bad_inter_checksum[4] = bad_inter_checksum[4].wrapping_sub(1);
+    assert_eq!(
+        bad_inter_checksum
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b)),
+        0,
+        "test precondition: main checksum remains 0"
+    );
+    assert_eq!(
+        parse_entry_point_21(&bad_inter_checksum),
+        Err(SmbiosError::InvalidChecksum)
+    );
+}
+
+#[test]
 fn extracts_type1_system_and_type2_baseboard_info_for_steam_deck_galileo() {
     let mut table = Vec::new();
     // Type 0 BIOS Information (no strings needed, exercises skipping earlier records)

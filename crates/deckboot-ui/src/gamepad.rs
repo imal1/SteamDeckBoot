@@ -154,6 +154,63 @@ impl StickRepeater {
     }
 }
 
+/// Tracks independent [`StickRepeater`] state per connected gamepad identifier so
+/// multiple gamepads never clobber each other's held stick state.
+#[derive(Debug, Clone)]
+pub struct MultiStickRepeater<K> {
+    repeaters: Vec<(K, StickRepeater)>,
+}
+
+impl<K> Default for MultiStickRepeater<K> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K> MultiStickRepeater<K> {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            repeaters: Vec::new(),
+        }
+    }
+}
+
+impl<K: Copy + Eq> MultiStickRepeater<K> {
+    /// Updates one analog axis for gamepad `id` at monotonic timestamp `now`.
+    pub fn update(
+        &mut self,
+        id: K,
+        axis: StickAxis,
+        value: f32,
+        now: Duration,
+    ) -> Option<SemanticAction> {
+        if let Some((_, repeater)) = self.repeaters.iter_mut().find(|(k, _)| *k == id) {
+            return repeater.update(axis, value, now);
+        }
+        let mut repeater = StickRepeater::new();
+        let action = repeater.update(axis, value, now);
+        self.repeaters.push((id, repeater));
+        action
+    }
+
+    /// Polls every tracked gamepad unconditionally and returns all due repeat actions.
+    pub fn poll_all(&mut self, now: Duration) -> Vec<(K, SemanticAction)> {
+        let mut due = Vec::new();
+        for (id, repeater) in &mut self.repeaters {
+            if let Some(action) = repeater.poll(now) {
+                due.push((*id, action));
+            }
+        }
+        due
+    }
+
+    /// Removes state for a disconnected gamepad so it cannot emit stale repeats.
+    pub fn remove(&mut self, id: K) {
+        self.repeaters.retain(|(k, _)| *k != id);
+    }
+}
+
 /// Asynchronous messages pushed from the background `gilrs` thread into the GPUI view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GamepadMessage {
@@ -205,21 +262,19 @@ pub fn spawn_gamepad_listener() -> (GamepadListener, async_channel::Receiver<Gam
             let _ = tx.send_blocking(GamepadMessage::DevicesUpdated(connected_names(&gilrs)));
 
             let start = Instant::now();
-            let mut repeater = StickRepeater::new();
+            let mut repeaters = MultiStickRepeater::<gilrs::GamepadId>::new();
 
             while !stop_thread.load(Ordering::Relaxed) {
-                let mut had_event = false;
                 if let Some(ev) = gilrs.next_event_blocking(Some(Duration::from_millis(25))) {
-                    had_event = true;
-                    if !dispatch_gilrs_event(&gilrs, &ev, &mut repeater, start.elapsed(), &tx) {
+                    if !dispatch_gilrs_event(&gilrs, &ev, &mut repeaters, start.elapsed(), &tx) {
                         break;
                     }
-                    // Drain any immediately queued events before sleeping again.
+                    // Drain any immediately queued events before polling repeat timers.
                     while let Some(next_ev) = gilrs.next_event() {
                         if !dispatch_gilrs_event(
                             &gilrs,
                             &next_ev,
-                            &mut repeater,
+                            &mut repeaters,
                             start.elapsed(),
                             &tx,
                         ) {
@@ -228,13 +283,17 @@ pub fn spawn_gamepad_listener() -> (GamepadListener, async_channel::Receiver<Gam
                     }
                 }
 
-                if !had_event && let Some(action) = repeater.poll(start.elapsed()) {
-                    let detail = format!("Left Stick Repeat ({})", action.label());
+                // Poll active stick repeaters unconditionally on every tick so continuous
+                // analog jitter events can never starve hold-to-repeat.
+                for (pad_id, action) in repeaters.poll_all(start.elapsed()) {
+                    let pad = gilrs.gamepad(pad_id);
+                    let pad_name = pad.name();
+                    let detail = format!("Left Stick Repeat ({}) [{pad_name}]", action.label());
                     if tx
                         .send_blocking(GamepadMessage::Action { action, detail })
                         .is_err()
                     {
-                        break;
+                        return;
                     }
                 }
             }
@@ -255,16 +314,21 @@ fn connected_names(gilrs: &Gilrs) -> Vec<String> {
 fn dispatch_gilrs_event(
     gilrs: &Gilrs,
     ev: &gilrs::Event,
-    repeater: &mut StickRepeater,
+    repeaters: &mut MultiStickRepeater<gilrs::GamepadId>,
     elapsed: Duration,
     tx: &async_channel::Sender<GamepadMessage>,
 ) -> bool {
     let pad = gilrs.gamepad(ev.id);
     let pad_name = pad.name();
     match ev.event {
-        EventType::Connected | EventType::Disconnected => tx
+        EventType::Connected => tx
             .send_blocking(GamepadMessage::DevicesUpdated(connected_names(gilrs)))
             .is_ok(),
+        EventType::Disconnected => {
+            repeaters.remove(ev.id);
+            tx.send_blocking(GamepadMessage::DevicesUpdated(connected_names(gilrs)))
+                .is_ok()
+        }
         EventType::ButtonPressed(button, _) => match map_gamepad_button(button) {
             Some(GamepadCommand::Action(action, label)) => tx
                 .send_blocking(GamepadMessage::Action {
@@ -280,7 +344,7 @@ fn dispatch_gilrs_event(
             None => true,
         },
         EventType::AxisChanged(Axis::LeftStickX, value, _) => {
-            if let Some(action) = repeater.update(StickAxis::Horizontal, value, elapsed) {
+            if let Some(action) = repeaters.update(ev.id, StickAxis::Horizontal, value, elapsed) {
                 tx.send_blocking(GamepadMessage::Action {
                     action,
                     detail: format!("Left Stick X={value:.2} [{pad_name}]"),
@@ -291,7 +355,7 @@ fn dispatch_gilrs_event(
             }
         }
         EventType::AxisChanged(Axis::LeftStickY, value, _) => {
-            if let Some(action) = repeater.update(StickAxis::Vertical, value, elapsed) {
+            if let Some(action) = repeaters.update(ev.id, StickAxis::Vertical, value, elapsed) {
                 tx.send_blocking(GamepadMessage::Action {
                     action,
                     detail: format!("Left Stick Y={value:.2} [{pad_name}]"),

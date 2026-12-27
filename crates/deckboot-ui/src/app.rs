@@ -253,15 +253,10 @@ impl PocView {
             .get(index)
             .map_or("Unknown", |item| item.title);
 
-        self.focus_state.apply(InputEvent::new(
-            InputSource::Pointer,
-            SemanticAction::SelectIndex(index),
-            format!("Tap/Click {title}"),
-        ));
         let effect = self.focus_state.apply(InputEvent::new(
             InputSource::Pointer,
-            SemanticAction::Confirm,
-            format!("Activate {title}"),
+            SemanticAction::ActivateIndex(index),
+            format!("Tap/Click {title}"),
         ));
         if effect == FocusEffect::ExitRequested {
             println!("DECKBOOT_UI_EXIT reason=\"pointer-exit-card\"");
@@ -274,11 +269,13 @@ impl PocView {
         let is_focused = self.focus_state.focused_index() == idx;
         let is_confirmed = self.focus_state.confirmed_index() == Some(idx);
 
-        let badge_text = match item.kind {
-            FocusItemKind::BootTarget { media, .. } => media,
-            FocusItemKind::FirmwareSetup => "UEFI OsIndications",
-            FocusItemKind::Control(ControlActionKind::ClearLog) => "Diagnostics Reset",
-            FocusItemKind::Control(ControlActionKind::Exit) => "Clean Shutdown",
+        let (badge_text, detail_meta) = match item.kind {
+            FocusItemKind::BootTarget { loader, media } => {
+                (media, Some(format!("Loader: {loader}  ·  {media}")))
+            }
+            FocusItemKind::FirmwareSetup => ("UEFI OsIndications", None),
+            FocusItemKind::Control(ControlActionKind::ClearLog) => ("Diagnostics Reset", None),
+            FocusItemKind::Control(ControlActionKind::Exit) => ("Clean Shutdown", None),
         };
 
         let bg_color = if is_focused {
@@ -362,6 +359,13 @@ impl PocView {
                     .text_color(rgb(0xb8c7d9))
                     .child(item.subtitle),
             )
+            .children(detail_meta.map(|meta| {
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x88a2bd))
+                    .child(meta)
+                    .into_any_element()
+            }))
             .into_any_element()
     }
 }

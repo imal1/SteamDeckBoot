@@ -53,3 +53,20 @@ fn clear_fills_every_pixel_in_rgba_byte_order() {
     );
     assert_eq!(surface.pixel_at(1, 1), Some(slate));
 }
+
+#[test]
+fn clear_enforces_premultiplied_rgba8888_for_translucent_and_transparent_colors() {
+    let mut surface = FrameSurface::try_new(2, 1).expect("2x1 surface should allocate");
+
+    // Translucent straight RGBA (200, 100, 50, 128) -> premultiplied (100, 50, 25, 128).
+    surface.clear(RgbaColor::new(200, 100, 50, 128));
+    assert_eq!(surface.pixels(), &[100, 50, 25, 128, 100, 50, 25, 128]);
+    assert_eq!(
+        surface.pixel_at(0, 0),
+        Some(RgbaColor::new(100, 50, 25, 128))
+    );
+
+    // Fully transparent straight RGBA (255, 128, 64, 0) -> premultiplied (0, 0, 0, 0).
+    surface.clear(RgbaColor::new(255, 128, 64, 0));
+    assert_eq!(surface.pixels(), &[0, 0, 0, 0, 0, 0, 0, 0]);
+}

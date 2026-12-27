@@ -34,21 +34,33 @@ TIMEOUT_SECS="25"
 SAVE_LOG=""
 SHOW_OUTPUT="0"
 
+require_opt_arg() {
+  if [ "$#" -lt 2 ]; then
+    echo "smoke-uefi-probe: missing value for $1" >&2
+    usage >&2
+    exit 2
+  fi
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --efi)
+      require_opt_arg "$@"
       EFI_PATH="$2"
       shift 2
       ;;
     --profile)
+      require_opt_arg "$@"
       PROFILE="$2"
       shift 2
       ;;
     --timeout)
+      require_opt_arg "$@"
       TIMEOUT_SECS="$2"
       shift 2
       ;;
     --save-log)
+      require_opt_arg "$@"
       SAVE_LOG="$2"
       shift 2
       ;;

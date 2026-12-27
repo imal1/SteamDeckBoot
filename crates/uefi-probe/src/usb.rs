@@ -111,6 +111,29 @@ pub const fn classify_usb_interface(info: &UsbInterfaceInfo) -> UsbInterfaceTag 
     }
 }
 
+/// Formats compact bracketed endpoint summaries (e.g. `[ep81:INT(64B)]`), or an
+/// empty string when no endpoints were reported.
+#[must_use]
+pub fn format_usb_endpoints(endpoints: &[UsbEndpointInfo]) -> String {
+    if endpoints.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("[");
+    for (idx, ep) in endpoints.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push_str(&format!(
+            "ep{:02X}:{}({}B)",
+            ep.address,
+            ep.transfer_type_str(),
+            ep.max_packet_size
+        ));
+    }
+    out.push(']');
+    out
+}
+
 /// Formats a concise single-line summary for serial logs and on-screen display.
 #[must_use]
 pub fn format_usb_interface_line(info: &UsbInterfaceInfo) -> String {
@@ -138,20 +161,10 @@ pub fn format_usb_interface_line(info: &UsbInterfaceInfo) -> String {
         line.push('"');
     }
 
-    if !info.endpoints.is_empty() {
-        line.push_str(" [");
-        for (idx, ep) in info.endpoints.iter().enumerate() {
-            if idx > 0 {
-                line.push(' ');
-            }
-            line.push_str(&format!(
-                "ep{:02X}:{}({}B)",
-                ep.address,
-                ep.transfer_type_str(),
-                ep.max_packet_size
-            ));
-        }
-        line.push(']');
+    let endpoints = format_usb_endpoints(&info.endpoints);
+    if !endpoints.is_empty() {
+        line.push(' ');
+        line.push_str(&endpoints);
     }
 
     line

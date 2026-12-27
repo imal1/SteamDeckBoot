@@ -124,7 +124,6 @@ pub struct DisplayDiagnostics {
     pub gamescope_wsi_status: String,
     pub steam_deck_env: bool,
     pub has_sdl_controller_config: bool,
-    pub x11_scale_override: Option<String>,
 }
 
 impl DisplayDiagnostics {
@@ -134,9 +133,24 @@ impl DisplayDiagnostics {
         Self::from_lookup(|key| env::var(key).ok())
     }
 
-    /// Captures diagnostics from a caller-provided environment lookup closure.
+    /// Captures diagnostics from a caller-provided environment lookup closure for
+    /// the current target OS.
     #[must_use]
-    pub fn from_lookup<F>(mut get: F) -> Self
+    pub fn from_lookup<F>(get: F) -> Self
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        Self::from_lookup_for_unix_desktop(
+            get,
+            cfg!(any(target_os = "linux", target_os = "freebsd")),
+        )
+    }
+
+    /// Captures diagnostics from a caller-provided environment lookup closure with
+    /// an explicit Unix-desktop (`Wayland`/`X11`) vs native OS backend toggle so
+    /// tests verify both Linux and Windows behavior deterministically on any host.
+    #[must_use]
+    pub fn from_lookup_for_unix_desktop<F>(mut get: F, is_unix_desktop: bool) -> Self
     where
         F: FnMut(&str) -> Option<String>,
     {
@@ -151,12 +165,10 @@ impl DisplayDiagnostics {
         let disable_wsi = non_empty(get("DISABLE_GAMESCOPE_WSI"));
         let steam_deck_env = non_empty(get("SteamDeck")).as_deref() == Some("1");
         let has_sdl_controller_config = non_empty(get("SDL_GAMECONTROLLERCONFIG")).is_some();
-        let x11_scale_override =
-            non_empty(get("GPUI_X11_SCALE_FACTOR")).or_else(|| non_empty(get("GDK_SCALE")));
 
         let expected_backend = if gpui_headless {
             DisplayBackend::Headless
-        } else if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+        } else if is_unix_desktop {
             if wayland_display.is_some() {
                 DisplayBackend::Wayland
             } else if x11_display.is_some() {
@@ -190,7 +202,6 @@ impl DisplayDiagnostics {
             gamescope_wsi_status,
             steam_deck_env,
             has_sdl_controller_config,
-            x11_scale_override,
         }
     }
 }
