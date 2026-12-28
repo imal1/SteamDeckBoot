@@ -313,6 +313,8 @@ impl ServiceBackend for TestService {
     fn set_boot_guard_enabled(&self, enabled: bool) -> Result<BootGuardReport, HelperError> {
         *self.guard_enabled.lock().unwrap() = enabled;
         Ok(BootGuardReport {
+            config_synced: false,
+            warning: None,
             enabled,
             unit_name: "deckboot-guard.service".to_string(),
         })
@@ -1830,8 +1832,9 @@ fn guard_registration_tracks_only_the_local_loader_and_survives_configuration_ed
     );
     *core.platform().esp().fail_next_write_for.lock().unwrap() =
         Some(DECKBOOT_CONFIG_FILENAME.into());
-    assert!(core.set_boot_guard(false).is_err());
-    assert!(core.status().unwrap().boot_guard_enabled);
+    let report = core.set_boot_guard(false).unwrap();
+    assert!(!report.config_synced && report.warning.is_some());
+    assert!(!core.status().unwrap().boot_guard_enabled);
 }
 
 #[test]
@@ -2186,5 +2189,31 @@ fn diagnostics_distinguish_broken_native_loader_and_unknown_slot_without_modifyi
             assert!(core.run_boot_guard(false).unwrap().blocked);
         }
         assert_eq!(before, *p.esp.files.lock().unwrap());
+    }
+}
+
+#[test]
+fn disable_guard_stops_service_on_invalid_or_unavailable_host_config() {
+    for fault in ["broken", "missing esp", "write error"] {
+        let tmp = TempDir::new().unwrap();
+        let (core, _) = setup_healthy_installed_platform(tmp.path());
+        let p = core.platform();
+        match fault {
+            "broken" => p.esp.put_file(
+                "/esp",
+                "EFI/deckboot/deckboot.toml",
+                b"schema_version = 1\ntimeout_secs = 01".to_vec(),
+            ),
+            "missing esp" => p.probe.candidates.lock().unwrap().clear(),
+            _ => *p.esp.fail_next_write_for.lock().unwrap() = Some(DECKBOOT_CONFIG_FILENAME.into()),
+        }
+        let before = p.esp.files.lock().unwrap().clone();
+        let result = core.set_boot_guard(false).unwrap();
+        assert!(!result.enabled && !p.service.is_boot_guard_enabled().unwrap());
+        assert_eq!(before, *p.esp.files.lock().unwrap());
+        assert_eq!(
+            serde_json::to_value(&result).unwrap()["config_synced"],
+            false
+        );
     }
 }

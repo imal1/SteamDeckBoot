@@ -224,7 +224,7 @@ impl ServiceBackend for SteamOsServiceBackend {
             if enable_boot_guard {
                 self.run_systemctl(&["enable", UNIT_BOOT_GUARD_SERVICE])?;
             } else {
-                let _ = self.run_systemctl(&["disable", UNIT_BOOT_GUARD_SERVICE]);
+                self.run_systemctl(&["disable", "--now", UNIT_BOOT_GUARD_SERVICE])?;
             }
         }
 
@@ -254,20 +254,34 @@ impl ServiceBackend for SteamOsServiceBackend {
                 self.run_systemctl(&["enable", UNIT_BOOT_GUARD_SERVICE])?;
             }
         } else {
-            remove_if_exists(&self.guard_wants_link())?;
-            if self.manage_live_systemd {
-                let _ = self.run_systemctl(&["disable", UNIT_BOOT_GUARD_SERVICE]);
+            if self.manage_live_systemd
+                && guard_path
+                    .try_exists()
+                    .map_err(|e| HelperError::ServiceIo {
+                        detail: format!("cannot inspect {}: {e}", guard_path.display()),
+                    })?
+            {
+                self.run_systemctl(&["disable", "--now", UNIT_BOOT_GUARD_SERVICE])?;
             }
+            remove_if_exists(&self.guard_wants_link())?;
         }
 
         Ok(BootGuardReport {
+            config_synced: false,
+            warning: None,
             enabled,
             unit_name: UNIT_BOOT_GUARD_SERVICE.to_string(),
         })
     }
 
     fn is_boot_guard_enabled(&self) -> Result<bool, HelperError> {
-        Ok(self.guard_wants_link().symlink_metadata().is_ok())
+        match self.guard_wants_link().symlink_metadata() {
+            Ok(metadata) => Ok(metadata.file_type().is_symlink()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(HelperError::ServiceIo {
+                detail: format!("cannot check Boot Guard status: {err}"),
+            }),
+        }
     }
 
     fn remove_service_and_helper(

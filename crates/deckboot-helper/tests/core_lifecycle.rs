@@ -278,6 +278,8 @@ impl ServiceBackend for RecordingService {
             .push(format!("svc:set_guard:{enabled}"));
         *self.guard_enabled.lock().unwrap() = enabled;
         Ok(BootGuardReport {
+            config_synced: false,
+            warning: None,
             enabled,
             unit_name: "deckboot-guard.service".to_string(),
         })

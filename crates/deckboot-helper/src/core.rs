@@ -521,46 +521,72 @@ impl<P: HelperPlatform> HelperCore<P> {
     /// Enables or disables the optional Boot Guard service without altering other OS boot entries.
     pub fn set_boot_guard(&self, enabled: bool) -> Result<BootGuardReport, HelperError> {
         self.audited("set_boot_guard", |audit| {
-            let candidates = self.platform.probe().probe_esp_candidates()?;
-            let esp = select_host_esp(&candidates)
-                .map_err(|detail| HelperError::HostEspInvalid { detail })?;
-            let previous = self
-                .platform
-                .esp()
-                .read_deckboot_file(&esp, DECKBOOT_CONFIG_FILENAME)?;
-            let text = match previous.as_deref() {
-                Some(data) => std::str::from_utf8(data)
-                    .map_err(|e| HelperError::InvalidConfig {
-                        detail: e.to_string(),
-                    })?
-                    .to_owned(),
-                None => boot_config::BootConfig::default().to_toml(),
-            };
-            let updated = guard_config::<P>(&esp, &text, enabled)?;
             let service = self.platform.service();
-            let was_enabled = service.is_boot_guard_enabled()?;
-            let report = service.set_boot_guard_enabled(enabled)?;
+            // Disabling the service must never depend on a healthy or writable ESP.
+            let prepare = || -> Result<_, HelperError> {
+                let candidates = self.platform.probe().probe_esp_candidates()?;
+                let esp = select_host_esp(&candidates)
+                    .map_err(|detail| HelperError::HostEspInvalid { detail })?;
+                let previous = self
+                    .platform
+                    .esp()
+                    .read_deckboot_file(&esp, DECKBOOT_CONFIG_FILENAME)?;
+                let text = match previous {
+                    Some(data) => {
+                        String::from_utf8(data).map_err(|e| HelperError::InvalidConfig {
+                            detail: e.to_string(),
+                        })?
+                    }
+                    None => boot_config::BootConfig::default().to_toml(),
+                };
+                let updated = guard_config::<P>(&esp, &text, enabled)?;
+                Ok((esp, (text != updated).then_some(updated)))
+            };
+            let prepared = enabled.then(prepare).transpose()?;
+            let was_enabled = enabled && service.is_boot_guard_enabled()?;
+            let mut report = service.set_boot_guard_enabled(enabled)?;
+            if report.enabled != enabled || service.is_boot_guard_enabled()? != enabled {
+                return Err(HelperError::ServiceIo {
+                    detail: format!("Boot Guard did not reach enabled={enabled}"),
+                });
+            }
             audit.changes.push(format!(
                 "service:{}:enabled={}",
                 report.unit_name, report.enabled
             ));
-            if text != updated {
-                let hash = sha256_hex(updated.as_bytes());
-                if let Err(err) = self.platform.esp().atomic_write_deckboot_file(
-                    &esp,
-                    DECKBOOT_CONFIG_FILENAME,
-                    updated.as_bytes(),
-                    &hash,
-                ) {
-                    service.set_boot_guard_enabled(was_enabled)?;
-                    audit
-                        .changes
-                        .push(format!("service:reverted:enabled={was_enabled}"));
+            let sync = prepared
+                .map(Ok)
+                .unwrap_or_else(prepare)
+                .and_then(|(esp, updated)| {
+                    if let Some(text) = updated {
+                        let hash = sha256_hex(text.as_bytes());
+                        self.platform.esp().atomic_write_deckboot_file(
+                            &esp,
+                            DECKBOOT_CONFIG_FILENAME,
+                            text.as_bytes(),
+                            &hash,
+                        )?;
+                        audit.changes.push(format!(
+                            "esp:write:{DECKBOOT_CONFIG_FILENAME}:sha256={hash}"
+                        ));
+                    }
+                    Ok(())
+                });
+            match sync {
+                Ok(()) => report.config_synced = true,
+                Err(err) if !enabled => {
+                    audit.details = format!(
+                        "Boot Guard disabled. Host ESP configuration not synchronized: {err}"
+                    );
+                    report.warning = Some(audit.details.clone());
+                }
+                Err(err) => {
+                    if !was_enabled {
+                        service.set_boot_guard_enabled(false)?;
+                        audit.changes.push("service:reverted:enabled=false".into());
+                    }
                     return Err(err);
                 }
-                audit.changes.push(format!(
-                    "esp:write:{DECKBOOT_CONFIG_FILENAME}:sha256={hash}"
-                ));
             }
             Ok(report)
         })

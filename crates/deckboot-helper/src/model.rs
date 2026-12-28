@@ -250,6 +250,9 @@ pub struct UninstallReport {
 #[cfg_attr(target_os = "linux", derive(zlink::introspect::Type))]
 pub struct BootGuardReport {
     pub enabled: bool,
+    #[serde(default)]
+    pub config_synced: bool,
+    pub warning: Option<String>,
     pub unit_name: String,
 }
 

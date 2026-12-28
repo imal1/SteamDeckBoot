@@ -173,6 +173,8 @@ impl ServiceBackend for MockService {
     fn set_boot_guard_enabled(&self, enabled: bool) -> Result<BootGuardReport, HelperError> {
         *self.guard_enabled.lock().unwrap() = enabled;
         Ok(BootGuardReport {
+            config_synced: false,
+            warning: None,
             enabled,
             unit_name: "deckboot-guard.service".to_string(),
         })

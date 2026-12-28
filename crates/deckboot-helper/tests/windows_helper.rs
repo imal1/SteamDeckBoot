@@ -921,6 +921,8 @@ impl ServiceBackend for MockWindowsService {
         self.apply_ops(ops)?;
         *self.task_state.lock().unwrap() = next_state;
         Ok(BootGuardReport {
+            config_synced: false,
+            warning: None,
             enabled,
             unit_name: WINDOWS_TASK_FULL_PATH.to_string(),
         })

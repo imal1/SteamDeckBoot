@@ -123,6 +123,8 @@ impl ServiceBackend for WindowsTaskSchedulerBackend {
         execute_task_ops(&ops)?;
 
         Ok(BootGuardReport {
+            config_synced: false,
+            warning: None,
             enabled,
             unit_name: WINDOWS_TASK_FULL_PATH.to_string(),
         })
