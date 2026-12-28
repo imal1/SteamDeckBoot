@@ -1605,3 +1605,29 @@ fn windows_guard_confirms_a_bootnext_target_only_when_bootcurrent_is_windows() {
         boot_config::BootLoopStateStatus::Confirmed
     );
 }
+
+#[test]
+fn windows_preflight_does_not_promote_another_esp_when_same_disk_metadata_is_uncertain() {
+    for reverse in [false, true] {
+        for drive_type in [None, Some(0), Some(WIN32_DRIVE_FIXED)] {
+            let temp = TempDir::new().unwrap();
+            let (platform, _, _) = setup_dual_boot_windows_env(&temp);
+            {
+                let mut raw = platform.probe.raw_volumes.lock().unwrap();
+                let mut other = raw[1].clone();
+                other.drive_type = drive_type;
+                other.partition_guid = Some("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into());
+                other.volume_guid_path =
+                    r"\\?\Volume{aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee}\".into();
+                other.partition_number = 4;
+                other.read_only = true;
+                raw.push(other);
+                if reverse {
+                    raw.reverse();
+                }
+            }
+            let preflight = HelperCore::new(platform).preflight().unwrap();
+            assert!(!preflight.ok && preflight.host_esp.is_none());
+        }
+    }
+}

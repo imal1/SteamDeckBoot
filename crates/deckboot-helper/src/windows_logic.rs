@@ -418,9 +418,35 @@ fn convert_volume(
 /// Retain A/B partitions for diagnostics. These remain read-only and cannot pass Host ESP validation.
 #[must_use]
 pub fn windows_probe_candidates(volumes: &[RawWindowsVolumeInfo]) -> Vec<HostEspCandidate> {
+    // Count known GPT ESPs *before* discarding incomplete volume records.
+    // Native enumeration has already restricted this list to the system disk.
+    let ambiguous = volumes
+        .iter()
+        .filter(|vol| {
+            vol.is_gpt
+                && matches!(
+                    vol.drive_type,
+                    None | Some(WIN32_DRIVE_UNKNOWN) | Some(WIN32_DRIVE_FIXED)
+                )
+                && vol
+                    .partition_type_guid
+                    .as_deref()
+                    .and_then(|g| parse_uefi_guid(g).ok())
+                    .is_some_and(|g| format_uefi_guid(&g) == GPT_ESP_TYPE_GUID)
+                && !vol
+                    .partition_name
+                    .as_deref()
+                    .is_some_and(crate::core::is_steamos_ab_slot_label)
+        })
+        .count()
+        > 1;
     volumes
         .iter()
         .filter_map(|v| convert_volume(v, true).ok())
+        .map(|mut candidate| {
+            candidate.writable &= !ambiguous;
+            candidate
+        })
         .collect()
 }
 
