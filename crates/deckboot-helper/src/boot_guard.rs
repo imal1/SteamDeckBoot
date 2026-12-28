@@ -52,6 +52,7 @@ pub(crate) fn guard_config<P: HelperPlatform>(
     esp: &HostEspCandidate,
     text: &str,
     enabled: bool,
+    live_targets: Option<&[String]>,
 ) -> Result<String, HelperError> {
     let mut doc = crate::core::validate_config_toml(text)?;
     let Some(target) = local_target::<P>(esp) else {
@@ -77,7 +78,10 @@ pub(crate) fn guard_config<P: HelperPlatform>(
         doc.as_table_mut()
     };
     if !table.contains_key(key) {
-        if !enabled {
+        if !enabled
+            && !live_targets
+                .is_some_and(|list| list.iter().any(|id| !id.eq_ignore_ascii_case(&target)))
+        {
             return Ok(text.to_string());
         }
         table[key] = toml_edit::value(toml_edit::Array::new());
@@ -91,13 +95,38 @@ pub(crate) fn guard_config<P: HelperPlatform>(
         item.as_str()
             .is_some_and(|s| s.eq_ignore_ascii_case(&target))
     };
-    if targets.iter().any(matches) == enabled {
-        return Ok(text.to_string());
+    // Rollback restores preferences, but other OS installations own their live registrations.
+    let mut changed = false;
+    if let Some(live) = live_targets {
+        let before = targets.len();
+        targets.retain(|value| {
+            matches(value)
+                || value
+                    .as_str()
+                    .is_some_and(|id| live.iter().any(|other| other.eq_ignore_ascii_case(id)))
+        });
+        changed = before != targets.len();
+        for id in live {
+            if !id.eq_ignore_ascii_case(&target)
+                && !targets
+                    .iter()
+                    .any(|v| v.as_str().is_some_and(|old| old.eq_ignore_ascii_case(id)))
+            {
+                targets.push(id.as_str());
+                changed = true;
+            }
+        }
     }
-    if enabled {
-        targets.push(target);
-    } else {
-        targets.retain(|value| !matches(value));
+    if targets.iter().any(matches) != enabled {
+        if enabled {
+            targets.push(target);
+        } else {
+            targets.retain(|value| !matches(value));
+        }
+        changed = true;
+    }
+    if !changed {
+        return Ok(text.to_string());
     }
     let result = doc.to_string();
     crate::core::validate_config_toml(&result)?;
@@ -481,14 +510,13 @@ pub(crate) fn repair_steamos_boot_entry<P: HelperPlatform>(
     let fw = core.platform().firmware();
     let entries = enumerate_boot_entries(fw, Some(&esp))?;
     let deckboot_boot_num = entries.iter().find(|e| e.is_deckboot).map(|e| e.boot_num);
-    let existing_steamos = entries.iter().find(|e| {
-        !e.is_ephemeral
-            && !e.is_firmware_generic
-            && crate::core::on_partition(e.gpt_part_uuid.as_deref(), &esp)
+    let is_steamos = |e: &crate::model::FirmwareBootEntryInfo| {
+        e.is_native_os
             && e.efi_file_path
                 .as_deref()
                 .is_some_and(|p| p.eq_ignore_ascii_case(STEAMOS_LOADER_UEFI_PATH))
-    });
+    };
+    let existing_steamos = entries.iter().find(|entry| is_steamos(entry));
 
     let part_uuid = esp
         .part_uuid
@@ -514,19 +542,7 @@ pub(crate) fn repair_steamos_boot_entry<P: HelperPlatform>(
     })?;
 
     let (steamos_boot_num, created_new_entry) = match existing_steamos {
-        Some(existing) if existing.active => (existing.boot_num, false),
-        Some(existing) => {
-            let var_name = format_boot_var_name(existing.boot_num);
-            audit.intent(format!("nvram:write:{var_name}"))?;
-            fw.write_var(
-                EFI_GLOBAL_VARIABLE_GUID_STR,
-                &var_name,
-                EFI_VARIABLE_NV_BS_RT,
-                &encoded_opt,
-            )?;
-            audit.record(format!("nvram:write:{var_name}(reactivated SteamOS)"))?;
-            (existing.boot_num, false)
-        }
+        Some(existing) => (existing.boot_num, false),
         None => {
             let existing_nums = fw.list_boot_vars()?;
             let new_num = choose_deckboot_boot_slot(fw, &existing_nums)?;
@@ -561,6 +577,18 @@ pub(crate) fn repair_steamos_boot_entry<P: HelperPlatform>(
             &encode_boot_order(&new_order),
         )?;
         audit.record(format!("nvram:write:BootOrder={new_order:?}"))?;
+    }
+
+    if read_boot_order(fw)? != new_order
+        || !enumerate_boot_entries(fw, Some(&esp))?
+            .iter()
+            .any(|entry| entry.boot_num == steamos_boot_num && is_steamos(entry))
+    {
+        return Err(HelperError::FirmwareIo {
+            detail: format!(
+                "SteamOS Boot{steamos_boot_num:04X} or BootOrder failed read-back verification"
+            ),
+        });
     }
 
     audit.details =
@@ -655,16 +683,25 @@ fn confirm_pending_state_bin<P: HelperPlatform>(
             .read_var(EFI_GLOBAL_VARIABLE_GUID_STR, "BootCurrent")
             .map_err(|e| e.to_string())?
             .and_then(|r| boot_config::boot_option::decode_boot_next(&r.data).ok());
-        let matches = enumerate_boot_entries(fw, Some(esp))
+        let Some(num) = current.filter(|num| !(0x2000..=0x2fff).contains(num)) else {
+            return Ok(None);
+        };
+        let matches = fw
+            .read_var(EFI_GLOBAL_VARIABLE_GUID_STR, &format_boot_var_name(num))
             .map_err(|e| e.to_string())?
-            .iter()
-            .any(|entry| {
-                current == Some(entry.boot_num)
-                    && entry.active
-                    && (entry.is_native_os || entry.is_ephemeral)
-                    && crate::core::on_partition(entry.gpt_part_uuid.as_deref(), esp)
-                    && entry
-                        .efi_file_path
+            .and_then(|record| EfiLoadOption::decode(&record.data).ok())
+            .is_some_and(|opt| {
+                let (uuid, path) = boot_config::boot_option::extract_load_option_gpt_uuid_and_path(
+                    &opt.file_path_list,
+                );
+                opt.is_active_boot()
+                    && crate::core::hd_matches_host(&opt.file_path_list, esp)
+                    && crate::core::on_partition(
+                        uuid.map(|guid| crate::device_path::format_uefi_guid(&guid))
+                            .as_deref(),
+                        esp,
+                    )
+                    && path
                         .as_deref()
                         .zip(P::GUARD_LOADER_PATH)
                         .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))

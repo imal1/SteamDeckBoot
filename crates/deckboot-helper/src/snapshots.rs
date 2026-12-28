@@ -692,7 +692,16 @@ pub(crate) fn rollback_boot_snapshot<P: HelperPlatform>(
             detail: e.to_string(),
         })?;
         let enabled = core.platform().service().is_boot_guard_enabled()?;
-        *bytes = crate::boot_guard::guard_config::<P>(&esp, text, enabled)?.into_bytes();
+        let live = old_config
+            .as_deref()
+            .and_then(|raw| std::str::from_utf8(raw).ok())
+            .filter(|text| crate::core::validate_config_toml(text).is_ok())
+            .and_then(|text| boot_config::BootConfig::from_toml_str(text).ok());
+        let live_targets = live
+            .as_ref()
+            .map(|config| config.boot_guard_targets.as_slice());
+        *bytes =
+            crate::boot_guard::guard_config::<P>(&esp, text, enabled, live_targets)?.into_bytes();
     }
     let restored_config = verified.config_bytes.is_some();
     let restored_config_sha256 = verified.config_bytes.as_deref().map(sha256_hex);

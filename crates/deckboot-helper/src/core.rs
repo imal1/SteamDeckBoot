@@ -1,5 +1,5 @@
 use boot_config::boot_option::{
-    EFI_GLOBAL_VARIABLE_GUID_STR, EFI_VARIABLE_NV_BS_RT, EfiLoadOption, LOAD_OPTION_ACTIVE,
+    EFI_GLOBAL_VARIABLE_GUID_STR, EFI_VARIABLE_NV_BS_RT, EfiLoadOption,
     append_file_path_node_bytes, decode_boot_next, decode_boot_order, encode_boot_order,
     extract_load_option_gpt_uuid_and_path, format_boot_var_name,
 };
@@ -306,7 +306,7 @@ impl<P: HelperPlatform> HelperCore<P> {
                     .to_owned(),
                 (None, None) => boot_config::BootConfig::default().to_toml(),
             };
-            let config = guard_config::<P>(&esp, &config, request.enable_boot_guard)?;
+            let config = guard_config::<P>(&esp, &config, request.enable_boot_guard, None)?;
             let write_config = existing_config.as_deref() != Some(config.as_bytes());
 
             let efi_sha256 = sha256_hex(&efi_bytes);
@@ -549,7 +549,7 @@ impl<P: HelperPlatform> HelperCore<P> {
                     }
                     None => boot_config::BootConfig::default().to_toml(),
                 };
-                let updated = guard_config::<P>(&esp, &text, enabled)?;
+                let updated = guard_config::<P>(&esp, &text, enabled, None)?;
                 Ok((esp, (text != updated).then_some(updated)))
             };
             let prepared = enabled.then(prepare).transpose()?;
@@ -614,6 +614,7 @@ impl<P: HelperPlatform> HelperCore<P> {
                 &esp,
                 toml_content,
                 self.platform.service().is_boot_guard_enabled()?,
+                None,
             )?;
             let bytes = config.as_bytes();
             let sha256 = sha256_hex(bytes);
@@ -833,7 +834,7 @@ fn is_stage_one_loader(path: &str) -> bool {
     }
 }
 
-fn hd_matches_host(path: &[u8], esp: &HostEspCandidate) -> bool {
+pub(crate) fn hd_matches_host(path: &[u8], esp: &HostEspCandidate) -> bool {
     let mut nodes = path;
     while let Some(header) = nodes.get(..4) {
         let len = usize::from(u16::from_le_bytes([header[2], header[3]]));
@@ -1120,7 +1121,7 @@ pub(crate) fn enumerate_boot_entries(
             continue;
         };
 
-        let active = (opt.attributes & LOAD_OPTION_ACTIVE) != 0;
+        let active = opt.is_active_boot();
         let is_firmware_generic = (0x2000..=0x2FFF).contains(&boot_num);
         let is_ephemeral = !is_firmware_generic && opt.is_ephemeral();
         let (guid_bytes, efi_file_path) =
@@ -1129,21 +1130,21 @@ pub(crate) fn enumerate_boot_entries(
         let own_path = efi_file_path
             .as_deref()
             .is_some_and(|p| p.eq_ignore_ascii_case(DECKBOOT_EFI_UEFI_PATH));
+        let on_host = host.is_some_and(|esp| {
+            on_partition(gpt_part_uuid.as_deref(), esp) && hd_matches_host(&opt.file_path_list, esp)
+        });
         let is_deckboot = active
             && !is_firmware_generic
             && !is_ephemeral
             && opt.description == NVRAM_BOOT_LABEL
             && own_path
-            && host.is_some_and(|esp| on_partition(gpt_part_uuid.as_deref(), esp));
+            && on_host;
         let is_native_os = active
             && !own_path
             && !is_ephemeral
             && !is_firmware_generic
             && efi_file_path.as_deref().is_some_and(is_stage_one_loader)
-            && host.is_some_and(|esp| {
-                on_partition(gpt_part_uuid.as_deref(), esp)
-                    && hd_matches_host(&opt.file_path_list, esp)
-            });
+            && on_host;
 
         out.push(FirmwareBootEntryInfo {
             boot_num,

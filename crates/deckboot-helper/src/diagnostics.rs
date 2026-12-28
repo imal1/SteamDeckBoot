@@ -192,14 +192,29 @@ pub fn run_efi_diagnostics<P: HelperPlatform>(
 
     let mut findings = Vec::new();
 
-    if let Some(id) = crate::snapshots::pending_rollback(core, selected_esp.as_ref())? {
+    let pending = crate::snapshots::pending_rollback(core, selected_esp.as_ref())?;
+    let can_rollback = |host: &crate::HostEspCandidate| {
+        core.list_snapshots().is_ok_and(|list| {
+            list.snapshots.iter().any(|snap| {
+                snap.integrity_ok
+                    && crate::core::on_partition(Some(&snap.host_esp_part_uuid), host)
+                    && pending.as_deref().is_none_or(|id| id == snap.snapshot_id)
+            })
+        })
+    };
+    if let Some(id) = pending.as_deref() {
+        let repair_available = selected_esp.as_ref().is_some_and(can_rollback);
         findings.push(DiagnosticFinding {
             code: DiagnosticCode::SnapshotRollbackInterrupted,
             risk: DiagnosticRisk::RequiresConfirmation,
             summary: "Boot Snapshot rollback interrupted".into(),
-            detail: format!("Retry rollback of {id} with explicit confirmation to finish restoring the files and firmware state."),
-            repair_action: Some("rollback_snapshot".into()),
-            repair_available: true,
+            detail: if repair_available {
+                format!("Retry rollback of {id} with explicit confirmation to finish restoring the files and firmware state.")
+            } else {
+                format!("No matching verified local snapshot. Retry on the original OS with snapshot {id}.")
+            },
+            repair_action: repair_available.then(|| "rollback_snapshot".into()),
+            repair_available,
         });
     }
 
@@ -470,9 +485,7 @@ pub fn run_efi_diagnostics<P: HelperPlatform>(
             .find(|f| f.code == DiagnosticCode::DeckBootEfiMissingOrCorrupt)
     {
         damage.repair_action = Some("rollback_snapshot".into());
-        damage.repair_available = core.list_snapshots()?.snapshots.iter().any(|snap| {
-            snap.integrity_ok && crate::core::on_partition(Some(&snap.host_esp_part_uuid), host)
-        });
+        damage.repair_available = can_rollback(host);
     }
     let healthy = findings.is_empty();
 

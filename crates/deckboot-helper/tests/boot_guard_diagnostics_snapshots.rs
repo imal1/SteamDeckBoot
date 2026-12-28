@@ -2300,8 +2300,10 @@ fn rollback_reconciles_local_guard_with_service_preserving_other_os_and_comments
         core.write_config(&format!("schema_version = 1\n# test preserved\ntimeout_secs = 5\nboot_guard_targets = ['{other}']\n")).unwrap();
         let snapshot = core.create_snapshot(None).unwrap();
         core.set_boot_guard(enabled).unwrap();
-        core.write_config("schema_version = 1\ntimeout_secs = 12\n")
-            .unwrap();
+        core.write_config(&format!(
+            "schema_version = 1\ntimeout_secs = 12\nboot_guard_targets = ['{other}']\n"
+        ))
+        .unwrap();
         let result = core.rollback_snapshot(&snapshot.snapshot_id, true).unwrap();
         let bytes = core
             .platform()
@@ -2410,4 +2412,353 @@ fn guard_does_not_delete_a_temporary_slot_still_referenced_by_order() {
             .unwrap()
             .is_some()
     );
+}
+fn review_foreign_membership(snapshot_registered: bool) {
+    let tmp = TempDir::new().unwrap();
+    let (core, _) = setup_healthy_installed_platform(tmp.path());
+    let local = format!(r"{HOST_ESP_UUID}:\EFI\STEAMOS\STEAMCL.EFI");
+    let other = format!(r"{HOST_ESP_UUID}:\EFI\MICROSOFT\BOOT\BOOTMGFW.EFI");
+    let file = |enabled: bool, timeout: u8| {
+        let foreign = if enabled {
+            format!(", '{other}'")
+        } else {
+            String::new()
+        };
+        format!(
+            "schema_version = 1\ntimeout_secs = {timeout}\n[boot_guard]\nboot_guard_targets = ['{local}'{foreign}]\n"
+        )
+    };
+    let esp = core.platform().esp();
+    let update_as_foreign_helper = |enabled, timeout| {
+        esp.put_file(
+            "/esp",
+            "EFI/deckboot/deckboot.toml",
+            file(enabled, timeout).into_bytes(),
+        )
+    };
+    let read = || {
+        boot_config::BootConfig::from_toml_bytes(
+            &esp.read_deckboot_file(&valid_host_esp(), DECKBOOT_CONFIG_FILENAME)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    update_as_foreign_helper(snapshot_registered, 5);
+    assert_eq!(read().is_boot_guard_target(&other), snapshot_registered);
+    let snapshot = core.create_snapshot(None).unwrap();
+    update_as_foreign_helper(!snapshot_registered, 12);
+    assert_eq!(read().is_boot_guard_target(&other), !snapshot_registered);
+    core.rollback_snapshot(&snapshot.snapshot_id, true).unwrap();
+    let restored = read();
+    assert_eq!(restored.timeout_secs, 5);
+    assert!(restored.is_boot_guard_target(&local));
+    assert_eq!(
+        restored.is_boot_guard_target(&other),
+        !snapshot_registered,
+        "rollback changed the current Windows guard registration"
+    );
+}
+#[test]
+fn review_foreign_removed_after_snapshot() {
+    review_foreign_membership(true)
+}
+#[test]
+fn review_foreign_added_after_snapshot() {
+    review_foreign_membership(false)
+}
+
+#[test]
+fn review_steam_repair_of_wrong_partition_number() {
+    let tmp = TempDir::new().unwrap();
+    let (core, _) = setup_healthy_installed_platform(tmp.path());
+    let fw = core.platform().firmware();
+    let mut bad = load_option_for("SteamOS", HOST_ESP_UUID, r"\EFI\steamos\steamcl.efi");
+    bad.file_path_list[4..8].copy_from_slice(&99u32.to_le_bytes());
+    fw.set_boot_entry(1, &bad);
+    let before = core.run_diagnostics().unwrap();
+    assert!(before.has_code(DiagnosticCode::SteamosEntryMissing));
+    assert!(before.steamos_loader_intact);
+    assert!(core.repair_steamos_entry(false).is_err());
+    let repaired = core.repair_steamos_entry(true).unwrap();
+    assert_ne!(repaired.steamos_boot_num, 1);
+    assert_eq!(
+        fw.read_var(EFI_GLOBAL_VARIABLE_GUID_STR, "Boot0001")
+            .unwrap()
+            .unwrap()
+            .data,
+        bad.encode().unwrap()
+    );
+    let after = core.run_diagnostics().unwrap();
+    assert!(
+        !after.has_code(DiagnosticCode::SteamosEntryMissing),
+        "repair returned {:?}, still missing SteamOS entry",
+        repaired
+    );
+}
+#[test]
+fn review_uninstall_with_only_category_app_option() {
+    let tmp = TempDir::new().unwrap();
+    let (core, _) = setup_healthy_installed_platform(tmp.path());
+    let fw = core.platform().firmware();
+    let mut opt = load_option_for("SteamOS", HOST_ESP_UUID, r"\EFI\steamos\steamcl.efi");
+    opt.attributes |= 0x100;
+    fw.set_boot_entry(1, &opt);
+    let outcome = core.uninstall(deckboot_helper::UninstallRequest {
+        keep_snapshots: false,
+    });
+    assert!(
+        outcome.is_err(),
+        "uninstall with CATEGORY_APP succeeded: {:?}",
+        outcome
+    );
+}
+
+#[test]
+fn review_invalid_deckboot_geometry_cannot_be_promoted() {
+    let tmp = TempDir::new().unwrap();
+    let (core, _) = setup_healthy_installed_platform(tmp.path());
+    let fw = core.platform().firmware();
+    let own = core.status().unwrap().deckboot_boot_num.unwrap();
+    let mut bad = load_option_for("DeckBoot", HOST_ESP_UUID, DECKBOOT_EFI_UEFI_PATH);
+    bad.file_path_list[4..8].copy_from_slice(&99u32.to_le_bytes());
+    fw.set_boot_entry(own, &bad);
+    fw.set_boot_order(&[1, own]);
+    let report = core.run_boot_guard(false).unwrap();
+    let chosen = report.diagnostics.boot_order[0];
+    let data = fw
+        .read_var(EFI_GLOBAL_VARIABLE_GUID_STR, &format_boot_var_name(chosen))
+        .unwrap()
+        .unwrap()
+        .data;
+    let opt = EfiLoadOption::decode(&data).unwrap();
+    let number = u32::from_le_bytes(opt.file_path_list[4..8].try_into().unwrap());
+    assert_eq!(
+        number,
+        valid_host_esp().partition_number,
+        "guard promoted Boot{chosen:04X} and reported healthy={}",
+        report.diagnostics.healthy
+    );
+}
+#[test]
+fn review_marker_from_another_os_cannot_offer_a_local_repair() {
+    let origin = TempDir::new().unwrap();
+    let (core, _) = setup_healthy_installed_platform(origin.path());
+    let snapshot = core.create_snapshot(None).unwrap();
+    core.write_config("schema_version = 1\ntimeout_secs = 12\n")
+        .unwrap();
+    core.platform()
+        .esp()
+        .interrupt_before_config
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        std::panic::catch_unwind(|| core.rollback_snapshot(&snapshot.snapshot_id, true)).is_err()
+    );
+    let other_os = TempDir::new().unwrap();
+    let (other, _) = setup_healthy_installed_platform(other_os.path());
+    *other.platform().esp().files.lock().unwrap() =
+        core.platform().esp().files.lock().unwrap().clone();
+    *other.platform().firmware().vars.lock().unwrap() =
+        core.platform().firmware().vars.lock().unwrap().clone();
+    let diag = other.run_diagnostics().unwrap();
+    let finding = diag
+        .findings
+        .iter()
+        .find(|f| f.code == DiagnosticCode::SnapshotRollbackInterrupted)
+        .unwrap();
+    let result = other.rollback_snapshot(&snapshot.snapshot_id, true);
+    assert!(matches!(result, Err(HelperError::SnapshotNotFound { .. })));
+    assert!(
+        !finding.repair_available,
+        "diagnostics offer an unavailable repair with no local snapshot"
+    );
+}
+#[test]
+fn review_double_interruption_then_failed_retry_and_successful_recovery() {
+    let tmp = TempDir::new().unwrap();
+    let (core, v1) = setup_healthy_installed_platform(tmp.path());
+    let snapshot = core.create_snapshot(None).unwrap();
+    core.write_config("schema_version = 1\ntimeout_secs = 12\n")
+        .unwrap();
+    let p = core.platform();
+    p.esp().put_file(
+        "/esp",
+        "EFI/deckboot/deckboot.efi",
+        minimal_valid_uefi_pe(b"V2"),
+    );
+    let check = || {
+        assert_eq!(
+            p.esp()
+                .read_deckboot_file(&valid_host_esp(), boot_config::ROLLBACK_MARKER)
+                .unwrap()
+                .unwrap(),
+            snapshot.snapshot_id.as_bytes()
+        );
+        assert!(core.run_boot_guard(false).unwrap().blocked);
+        assert!(
+            core.rollback_snapshot(&snapshot.snapshot_id, false)
+                .is_err()
+        );
+        assert!(
+            core.run_diagnostics()
+                .unwrap()
+                .has_code(DiagnosticCode::SnapshotRollbackInterrupted)
+        );
+    };
+    for _ in 0..2 {
+        p.esp()
+            .interrupt_before_config
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            std::panic::catch_unwind(|| core.rollback_snapshot(&snapshot.snapshot_id, true))
+                .is_err()
+        );
+        check();
+    }
+    p.firmware()
+        .fail_next_order_write
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(core.rollback_snapshot(&snapshot.snapshot_id, true).is_err());
+    check();
+    core.rollback_snapshot(&snapshot.snapshot_id, true).unwrap();
+    assert!(core.run_diagnostics().unwrap().healthy);
+    assert_eq!(
+        p.esp()
+            .read_deckboot_file(&valid_host_esp(), DECKBOOT_EFI_FILENAME)
+            .unwrap()
+            .unwrap(),
+        v1
+    );
+    assert!(
+        p.esp()
+            .read_deckboot_file(&valid_host_esp(), boot_config::ROLLBACK_MARKER)
+            .unwrap()
+            .is_none()
+    );
+}
+#[test]
+fn review_p2_ambiguity_and_p1_missing_file_prevent_uninstall() {
+    let tmp = TempDir::new().unwrap();
+    let (core, _) = setup_healthy_installed_platform(tmp.path());
+    let p = core.platform();
+    let initial = p.firmware().vars.lock().unwrap().clone();
+    let mut second = valid_host_esp();
+    second.part_uuid = Some("331122ab-cdef-4321-abcd-778899221122".into());
+    second.device_path = Some("/dev/nvme1n1p1".into());
+    p.probe().candidates.lock().unwrap().push(second);
+    for _ in 0..2 {
+        assert!(
+            core.uninstall(deckboot_helper::UninstallRequest {
+                keep_snapshots: false
+            })
+            .is_err()
+        );
+        assert_eq!(*p.firmware().vars.lock().unwrap(), initial);
+        p.probe().candidates.lock().unwrap().reverse();
+    }
+    p.probe().candidates.lock().unwrap().pop();
+    p.esp()
+        .files
+        .lock()
+        .unwrap()
+        .remove(&("/esp".into(), "efi/steamos/steamcl.efi".into()));
+    assert!(
+        core.uninstall(deckboot_helper::UninstallRequest {
+            keep_snapshots: false
+        })
+        .is_err()
+    );
+    assert_eq!(*p.firmware().vars.lock().unwrap(), initial);
+    assert!(
+        p.esp()
+            .read_deckboot_file(&valid_host_esp(), DECKBOOT_EFI_FILENAME)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn review_confirmation_checks_chainload_and_bootnext_identities() {
+    for bootnext in [false, true] {
+        for correct in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let (core, _) = setup_healthy_installed_platform(tmp.path());
+            let p = core.platform();
+            let steam = format!(r"{HOST_ESP_UUID}:\EFI\STEAMOS\STEAMCL.EFI");
+            let windows = format!(r"{HOST_ESP_UUID}:\EFI\MICROSOFT\BOOT\BOOTMGFW.EFI");
+            let pending = BootLoopState::idle().arm_for_guarded_auto_boot(&steam, bootnext);
+            p.esp()
+                .put_file("/esp", "EFI/deckboot/state.bin", pending.encode().to_vec());
+            if bootnext {
+                p.firmware().set_boot_entry(
+                    2,
+                    &load_option_for(
+                        "Windows",
+                        HOST_ESP_UUID,
+                        r"\EFI\Microsoft\Boot\bootmgfw.efi",
+                    ),
+                );
+                p.firmware().set(
+                    EFI_GLOBAL_VARIABLE_GUID_STR,
+                    "BootCurrent",
+                    EFI_VARIABLE_VOLATILE_BS_RT,
+                    encode_boot_next(if correct { 1 } else { 2 }).to_vec(),
+                );
+            } else {
+                let payload = BootHandoffPayload {
+                    version: "0.2.0".into(),
+                    source: HandoffSource::Chainload,
+                    loader_device_part_uuid: Some(HOST_ESP_UUID.into()),
+                    target_id: if correct {
+                        steam.clone()
+                    } else {
+                        windows.clone()
+                    },
+                    target_part_uuid: Some(HOST_ESP_UUID.into()),
+                    time_init_usec: 1300,
+                    time_exec_usec: 2000,
+                    loader_features: 0,
+                };
+                for var in build_handoff_variables(&payload) {
+                    p.firmware()
+                        .set(var.vendor.guid_str(), var.name, var.attributes, var.data);
+                }
+            }
+            let result = core.run_boot_guard(false).unwrap();
+            assert_eq!(result.state_bin_confirmed, correct);
+            let bytes = p
+                .esp()
+                .read_deckboot_file(&valid_host_esp(), DECKBOOT_STATE_FILENAME)
+                .unwrap()
+                .unwrap();
+            let state = BootLoopState::decode(&bytes).unwrap();
+            assert_eq!(state.needs_os_confirm(), !correct);
+        }
+    }
+}
+
+#[test]
+fn bootnext_current_ephemeral_requires_matching_host_partition() {
+    for (number, expected) in [(1, true), (99, false)] {
+        let tmp = TempDir::new().unwrap();
+        let (core, _) = setup_healthy_installed_platform(tmp.path());
+        let p = core.platform();
+        let steam = format!(r"{HOST_ESP_UUID}:\EFI\STEAMOS\STEAMCL.EFI");
+        let pending = BootLoopState::idle().arm_for_guarded_auto_boot(&steam, true);
+        p.esp()
+            .put_file("/esp", "EFI/deckboot/state.bin", pending.encode().to_vec());
+        let mut path =
+            load_option_for("SteamOS", HOST_ESP_UUID, r"\EFI\steamos\steamcl.efi").file_path_list;
+        path[4..8].copy_from_slice(&u32::to_le_bytes(number));
+        p.firmware()
+            .set_boot_entry(0x80, &EfiLoadOption::new_ephemeral(path));
+        p.firmware().set(
+            EFI_GLOBAL_VARIABLE_GUID_STR,
+            "BootCurrent",
+            EFI_VARIABLE_VOLATILE_BS_RT,
+            encode_boot_next(0x80).to_vec(),
+        );
+        let result = core.run_boot_guard(false).unwrap();
+        assert_eq!(result.state_bin_confirmed, expected);
+    }
 }

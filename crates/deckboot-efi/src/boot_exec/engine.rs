@@ -721,7 +721,7 @@ fn load_option_matches_target(
     target: &BootTarget,
     full_device_path: &[u8],
 ) -> bool {
-    if opt.attributes & boot_config::boot_option::LOAD_OPTION_ACTIVE == 0 {
+    if !opt.is_active_boot() {
         return false;
     }
     if target.partition.has_cloned_guid() {
@@ -731,7 +731,17 @@ fn load_option_matches_target(
     if let (Some(opt_guid), Some(target_guid), Some(raw_opt_path)) =
         (opt_uuid, target.partition.part_uuid, opt_path)
     {
+        let facts = crate::discovery::inspect_device_path(&opt.file_path_list);
         return opt_guid == target_guid
+            && facts.hard_drive.is_some_and(|hd| {
+                Some(hd.partition_number) == target.partition.partition_number
+                    && Some(hd.partition_start) == target.partition.partition_start
+                    && Some(hd.partition_size) == target.partition.partition_size
+            })
+            && (facts.disk_prefix.is_empty()
+                || facts.disk_prefix
+                    == crate::discovery::inspect_device_path(&target.partition.device_path_bytes)
+                        .disk_prefix)
             && canonical_uefi_path_key(&raw_opt_path) == target.canonical_path_key;
     }
     target.partition.part_uuid.is_none()

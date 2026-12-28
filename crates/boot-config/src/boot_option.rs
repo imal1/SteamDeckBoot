@@ -101,11 +101,19 @@ impl EfiLoadOption {
         )
     }
 
+    /// An active normal boot option, excluding applications and reserved categories (UEFI §3.1.3).
+    #[must_use]
+    pub const fn is_active_boot(&self) -> bool {
+        const LOAD_OPTION_CATEGORY: u32 = 0x0000_1f00;
+        self.attributes & (LOAD_OPTION_ACTIVE | LOAD_OPTION_CATEGORY) == LOAD_OPTION_ACTIVE
+    }
+
     /// Returns `true` strictly when both `description` and `optional_data` match DeckBoot's
     /// exclusive Ephemeral Boot Slot contract so third-party / Insyde entries are never touched.
     #[must_use]
     pub fn is_ephemeral(&self) -> bool {
-        self.description == EPHEMERAL_BOOT_DESCRIPTION
+        self.is_active_boot()
+            && self.description == EPHEMERAL_BOOT_DESCRIPTION
             && self.optional_data.as_slice() == EPHEMERAL_BOOT_MAGIC
     }
 

@@ -996,15 +996,19 @@ fn bootnext_does_not_reuse_an_inactive_or_truncated_load_option() {
         r"\EFI\Boot\Bootx64.efi",
         deckboot_efi::discovery::MediaKind::External,
     );
-    for active in [true, false] {
+    for fault in ["truncated", "inactive", "wrong partition", "wrong disk"] {
         let mut fw = FakeBootExecBackend::default();
         let mut path =
             append_file_path_node_bytes(&sample_gpt_part_dp([7; 16]), &target.file_path).unwrap();
-        if active {
+        if fault == "truncated" {
             path.pop();
+        } else if fault == "wrong partition" {
+            path[4..8].copy_from_slice(&99_u32.to_le_bytes());
+        } else if fault == "wrong disk" {
+            path.splice(0..0, [3, 5, 6, 0, 2, 1]);
         }
         let mut opt = EfiLoadOption::new_active("USB", path, vec![]);
-        if !active {
+        if fault == "inactive" {
             opt.attributes = 0;
         }
         fw.seed_var(
@@ -1140,5 +1144,47 @@ fn cloned_guid_does_not_reuse_another_disk_or_an_ambiguous_short_path() {
     assert!(matches!(
         result.slot_kind,
         BootNextSlotKind::EphemeralSlot { .. }
+    ));
+}
+
+#[test]
+fn application_category_entries_are_not_bootnext_slots_or_cleanup_targets() {
+    use deckboot_efi::boot_exec::{BootExecContext, BootNextSlotKind, prepare_bootnext};
+    let target = sample_target(
+        [0x77; 16],
+        "disk",
+        "SteamOS",
+        r"\EFI\steamos\steamcl.efi",
+        deckboot_efi::discovery::MediaKind::Internal,
+    );
+    let mut fw = FakeBootExecBackend::default();
+    let path = append_file_path_node_bytes(&target.partition.device_path_bytes, &target.file_path)
+        .unwrap();
+    for (name, mut opt) in [
+        (
+            "Boot0001",
+            EfiLoadOption::new_active("SteamOS", path.clone(), vec![]),
+        ),
+        ("Boot0080", EfiLoadOption::new_ephemeral(path)),
+    ] {
+        opt.attributes |= 0x100;
+        fw.seed_var(
+            EFI_GLOBAL_VARIABLE_GUID,
+            name,
+            EFI_VARIABLE_NV_BS_RT,
+            opt.encode().unwrap(),
+        );
+    }
+    let original = fw.vars.clone();
+    assert!(
+        cleanup_ephemeral_boot_slots(&mut fw)
+            .removed_slots
+            .is_empty()
+    );
+    assert_eq!(fw.vars, original);
+    let result = prepare_bootnext(&mut fw, &target, &BootExecContext::new("0.1.0", 1)).unwrap();
+    assert!(matches!(
+        result.slot_kind,
+        BootNextSlotKind::EphemeralSlot { slot: 0x81, .. }
     ));
 }
