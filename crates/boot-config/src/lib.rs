@@ -2,6 +2,9 @@
 
 extern crate alloc;
 
+pub mod boot_option;
+pub mod handoff;
+
 use alloc::format;
 use alloc::string::String;
 
