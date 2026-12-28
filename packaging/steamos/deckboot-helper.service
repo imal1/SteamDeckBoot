@@ -1,0 +1,20 @@
+[Unit]
+Description=DeckBoot Privileged Helper Service (Varlink)
+Documentation=https://github.com/imal1/SteamDeckBoot
+Requires=deckboot-helper.socket
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/opt/deckboot/deckboot-helper serve --idle-timeout-secs 60
+User=root
+Group=root
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectHome=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_LINUX_IMMUTABLE CAP_CHOWN CAP_FOWNER
+
+[Install]
+Also=deckboot-helper.socket
