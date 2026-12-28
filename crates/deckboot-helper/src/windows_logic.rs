@@ -477,6 +477,8 @@ pub fn resolve_program_data_paths(
 ) -> Result<WindowsInstallPaths, HelperError> {
     let trimmed = program_data_root.trim();
     if trimmed.is_empty()
+        || trimmed != program_data_root
+        || trimmed.contains(['%', '"', '\r', '\n'])
         || trimmed.contains('\0')
         || trimmed.contains('/')
         || trimmed.starts_with(r"\\")
@@ -496,8 +498,8 @@ pub fn resolve_program_data_paths(
     }
 
     let clean_root = trimmed.trim_end_matches('\\');
-    for seg in clean_root[3..].split('\\') {
-        if seg == "." || seg == ".." {
+    for seg in clean_root.get(3..).unwrap_or_default().split('\\') {
+        if seg.is_empty() || seg.ends_with(['.', ' ']) || seg.contains(':') {
             return Err(HelperError::ServiceIo {
                 detail: format!(
                     "path traversal segment not permitted in ProgramData root: '{program_data_root}'"
@@ -562,7 +564,7 @@ pub fn build_boot_guard_task_spec(
     let trimmed_exe = helper_exe_path.trim();
     if trimmed_exe.is_empty()
         || trimmed_exe.contains('\0')
-        || trimmed_exe.contains('"')
+        || trimmed_exe.contains(['"', '%'])
         || trimmed_exe.contains('\r')
         || trimmed_exe.contains('\n')
     {
@@ -645,7 +647,7 @@ pub fn validate_boot_guard_task_spec(spec: &BootGuardTaskSpec) -> Result<(), Hel
     }
     if spec.exec_path.trim().is_empty()
         || spec.exec_path.contains('\0')
-        || spec.exec_path.contains('"')
+        || spec.exec_path.contains(['"', '%'])
     {
         return Err(HelperError::ServiceIo {
             detail: format!("invalid scheduled task exec_path: '{}'", spec.exec_path),
@@ -698,12 +700,15 @@ pub fn plan_task_toggle(
     helper_exe_path: &str,
     enabled: bool,
 ) -> Result<(Vec<TaskLifecycleOp>, TaskState), HelperError> {
+    if enabled {
+        // Recreate the canonical SYSTEM task instead of trusting an existing task's action.
+        return plan_task_install(helper_exe_path, true);
+    }
     match current {
         TaskState::Registered { .. } => Ok((
             vec![TaskLifecycleOp::SetEnabled(enabled)],
             TaskState::Registered { enabled },
         )),
-        TaskState::Absent if enabled => plan_task_install(helper_exe_path, true),
         TaskState::Absent => Ok((Vec::new(), TaskState::Absent)),
     }
 }

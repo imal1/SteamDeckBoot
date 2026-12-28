@@ -20,9 +20,10 @@ use windows::Win32::System::TaskScheduler::{
 use windows::Win32::System::Variant::VARIANT;
 use windows_core::{BSTR, Error as WinError, Interface, PCWSTR};
 
+use super::task_security;
 use crate::model::{
-    BootGuardReport, DeployedServiceInfo, HelperError, RemovedServiceInfo,
-    WINDOWS_DEFAULT_PROGRAM_DATA, WINDOWS_TASK_FOLDER, WINDOWS_TASK_FULL_PATH, WINDOWS_TASK_NAME,
+    BootGuardReport, DeployedServiceInfo, HelperError, RemovedServiceInfo, WINDOWS_TASK_FOLDER,
+    WINDOWS_TASK_FULL_PATH, WINDOWS_TASK_NAME,
 };
 use crate::traits::ServiceBackend;
 use crate::windows_logic::{
@@ -70,36 +71,56 @@ impl Drop for ComGuard {
 /// Native Windows Task Scheduler 2.0 & `%ProgramData%\DeckBoot` [`ServiceBackend`].
 #[derive(Clone, Debug)]
 pub struct WindowsTaskSchedulerBackend {
-    program_data_root: String,
+    program_data_root: Option<String>,
 }
 
 impl WindowsTaskSchedulerBackend {
-    /// Production backend rooted at `%ProgramData%\DeckBoot` (falling back to `C:\ProgramData`).
+    /// Live installations use the system ProgramData known folder, independent of caller environment.
     #[must_use]
     pub fn live() -> Self {
-        let root = std::env::var("ProgramData")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| WINDOWS_DEFAULT_PROGRAM_DATA.to_string());
         Self {
-            program_data_root: root,
+            program_data_root: None,
         }
     }
 
     #[must_use]
     pub fn with_program_data_root(program_data_root: impl Into<String>) -> Self {
         Self {
-            program_data_root: program_data_root.into(),
+            program_data_root: Some(program_data_root.into()),
         }
     }
 
     /// Returns the validated `%ProgramData%\DeckBoot` install, state, and snapshot paths.
     pub fn install_paths(&self) -> Result<WindowsInstallPaths, HelperError> {
-        resolve_program_data_paths(&self.program_data_root)
+        let paths = self.paths()?;
+        for dir in [&paths.base_dir, &paths.state_dir, &paths.snapshots_dir] {
+            task_security::verify(Path::new(dir), true, false)?;
+        }
+        task_security::verify(Path::new(&paths.helper_exe), false, false)?;
+        Ok(paths)
+    }
+
+    fn paths(&self) -> Result<WindowsInstallPaths, HelperError> {
+        match &self.program_data_root {
+            Some(root) => resolve_program_data_paths(root),
+            None => resolve_program_data_paths(&task_security::program_data()?),
+        }
     }
 }
 
 impl ServiceBackend for WindowsTaskSchedulerBackend {
+    fn prepare_mutation_storage(&self, audit_dir: &Path, action: &str) -> Result<(), HelperError> {
+        task_security::secure_directory(audit_dir)?;
+        if action != "set_boot_guard" {
+            let paths = self.install_paths()?;
+            if action == "create_snapshot" {
+                task_security::secure_directory(Path::new(&paths.base_dir))?;
+                task_security::secure_directory(Path::new(&paths.snapshots_dir))?;
+            }
+        }
+        Ok(())
+    }
+
     fn deploy_helper_and_units(
         &self,
         enable_boot_guard: bool,
@@ -118,9 +139,16 @@ impl ServiceBackend for WindowsTaskSchedulerBackend {
     }
 
     fn set_boot_guard_enabled(&self, enabled: bool) -> Result<BootGuardReport, HelperError> {
-        let paths = self.install_paths()?;
+        let helper = if enabled {
+            let paths = self.install_paths()?;
+            task_security::verify(Path::new(&paths.helper_exe), false, true)?;
+            paths.helper_exe
+        } else {
+            // Disabling only touches the fixed task, even if installation storage is damaged.
+            String::new()
+        };
         let current = query_boot_guard_task_state()?;
-        let (ops, _) = plan_task_toggle(current, &paths.helper_exe, enabled)?;
+        let (ops, _) = plan_task_toggle(current, &helper, enabled)?;
         execute_task_ops(&ops)?;
 
         Ok(BootGuardReport {
@@ -181,7 +209,7 @@ impl ServiceBackend for WindowsTaskSchedulerBackend {
     }
 
     fn audit_dir(&self) -> Option<PathBuf> {
-        self.install_paths()
+        self.paths()
             .ok()
             .map(|paths| PathBuf::from(paths.base_dir).with_file_name("DeckBootAudit"))
     }
@@ -195,9 +223,7 @@ impl ServiceBackend for WindowsTaskSchedulerBackend {
 
 fn deploy_helper_binary_and_dirs(paths: &WindowsInstallPaths) -> Result<(), HelperError> {
     for dir in [&paths.base_dir, &paths.state_dir, &paths.snapshots_dir] {
-        fs::create_dir_all(dir).map_err(|e| HelperError::ServiceIo {
-            detail: format!("failed to create directory '{dir}': {e}"),
-        })?;
+        task_security::secure_directory(Path::new(dir))?;
     }
 
     let target_exe = Path::new(&paths.helper_exe);
@@ -212,13 +238,20 @@ fn deploy_helper_binary_and_dirs(paths: &WindowsInstallPaths) -> Result<(), Help
     if !same_path {
         let tmp_exe = Path::new(&paths.base_dir)
             .join(format!(".deckboot-helper.tmp.{}.exe", std::process::id()));
-        fs::copy(&current_exe, &tmp_exe).map_err(|e| HelperError::ServiceIo {
-            detail: format!(
-                "failed to stage helper binary {} -> {}: {e}",
-                current_exe.display(),
-                tmp_exe.display()
-            ),
+        crate::audit::check_private_path(&current_exe)?;
+        let mut source = fs::File::open(&current_exe).map_err(|e| HelperError::ServiceIo {
+            detail: format!("cannot open active helper '{}': {e}", current_exe.display()),
         })?;
+        let mut staged = task_security::new_executable(&tmp_exe)?;
+        let copy_result = std::io::copy(&mut source, &mut staged).and_then(|_| staged.sync_all());
+        drop(staged);
+        if let Err(e) = copy_result {
+            let _ = fs::remove_file(&tmp_exe);
+            return Err(HelperError::ServiceIo {
+                detail: format!("failed to stage helper binary '{}': {e}", tmp_exe.display()),
+            });
+        }
+        task_security::verify(&tmp_exe, false, true)?;
         fs::rename(&tmp_exe, target_exe).map_err(|e| {
             let _ = fs::remove_file(&tmp_exe);
             HelperError::ServiceIo {
@@ -226,7 +259,7 @@ fn deploy_helper_binary_and_dirs(paths: &WindowsInstallPaths) -> Result<(), Help
             }
         })?;
     }
-    Ok(())
+    task_security::verify(target_exe, false, true)
 }
 
 fn cleanup_helper_files(
@@ -657,6 +690,7 @@ fn register_boot_guard_task(
     // 6. Register into `\DeckBoot\BootGuard` with TASK_CREATE_OR_UPDATE
     let empty = VARIANT::default();
     let system_user = VARIANT::from(BSTR::from(spec.principal_user_id.as_str()));
+    let task_acl = VARIANT::from(BSTR::from("D:P(A;;GA;;;SY)(A;;GA;;;BA)"));
     unsafe {
         folder.RegisterTaskDefinition(
             &BSTR::from(spec.task_name.as_str()),
@@ -665,7 +699,7 @@ fn register_boot_guard_task(
             &system_user,
             &empty,
             TASK_LOGON_SERVICE_ACCOUNT,
-            &empty,
+            &task_acl,
         )
     }
     .map_err(|e| HelperError::ServiceIo {

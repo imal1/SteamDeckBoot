@@ -126,6 +126,15 @@ pub trait ServiceBackend {
         None
     }
 
+    /// Secure the journal and check privileged storage before the first mutation.
+    fn prepare_mutation_storage(
+        &self,
+        audit_dir: &std::path::Path,
+        _action: &str,
+    ) -> Result<(), HelperError> {
+        crate::audit::ensure_private_dir(audit_dir)
+    }
+
     /// Persistent audit directory. Production logs outlive removal of the installed helper.
     fn audit_dir(&self) -> Option<PathBuf> {
         self.state_dir()

@@ -4,6 +4,7 @@ pub mod esp;
 pub mod firmware;
 pub mod privilege;
 pub mod task_scheduler;
+mod task_security;
 
 use crate::fs_esp::FsEspBackend;
 use crate::traits::HelperPlatform;

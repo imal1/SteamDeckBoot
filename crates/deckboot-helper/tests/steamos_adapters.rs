@@ -412,3 +412,24 @@ fn ordinary_source_is_only_accepted_by_the_unprivileged_sandbox() {
             .is_ok()
     );
 }
+
+#[test]
+fn steamos_sandbox_source_requires_a_bounded_regular_file() {
+    use deckboot_helper::{HostProbe, linux::SteamOsHostProbe};
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("staged.efi");
+    let payload = minimal_valid_uefi_pe(b"source");
+    fs::write(&source, &payload).unwrap();
+    let probe = SteamOsHostProbe::sandbox(tmp.path());
+    let read = || probe.read_source_efi(source.to_str().unwrap());
+    assert_eq!(read().unwrap(), payload);
+    assert!(probe.read_source_efi(tmp.path().to_str().unwrap()).is_err());
+    let link = tmp.path().join("redirect.efi");
+    std::os::unix::fs::symlink(&source, &link).unwrap();
+    assert!(probe.read_source_efi(link.to_str().unwrap()).is_err());
+    fs::File::create(&source)
+        .unwrap()
+        .set_len(deckboot_helper::MAX_EFI_BYTES as u64 + 1)
+        .unwrap();
+    assert!(read().is_err());
+}

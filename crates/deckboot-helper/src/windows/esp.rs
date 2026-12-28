@@ -5,13 +5,15 @@ use std::ffi::c_void;
 use std::fs;
 use std::io::Read;
 use std::mem::size_of;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, GENERIC_READ, GetLastError, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     BusTypeAta, BusTypeMmc, BusTypeNvme, BusTypeSata, CreateFileW, FILE_ATTRIBUTE_NORMAL,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose,
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW, OPEN_EXISTING,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDiskFreeSpaceExW, GetDriveTypeW,
+    GetVolumeInformationW, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
@@ -75,10 +77,18 @@ impl HostProbe for WindowsEspProbe {
             });
         }
         let path = Path::new(source_path);
-        let meta = fs::metadata(path).map_err(|e| HelperError::InvalidEfiImage {
+        crate::audit::check_private_path(path)?;
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)
+            .map_err(|e| HelperError::InvalidEfiImage {
+                detail: format!("cannot open source EFI '{}': {e}", path.display()),
+            })?;
+        let meta = file.metadata().map_err(|e| HelperError::InvalidEfiImage {
             detail: format!("cannot inspect source EFI '{}': {e}", path.display()),
         })?;
-        if !meta.is_file() {
+        if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
             return Err(HelperError::InvalidEfiImage {
                 detail: format!("source EFI '{}' is not a regular file", path.display()),
             });
@@ -92,9 +102,6 @@ impl HostProbe for WindowsEspProbe {
                 ),
             });
         }
-        let mut file = fs::File::open(path).map_err(|e| HelperError::InvalidEfiImage {
-            detail: format!("cannot open source EFI '{}': {e}", path.display()),
-        })?;
         let mut buf = Vec::with_capacity(meta.len() as usize);
         file.by_ref()
             .take((MAX_EFI_BYTES + 1) as u64)

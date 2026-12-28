@@ -1670,3 +1670,58 @@ fn windows_deferred_uninstall_distinguishes_pending_reboot_in_reply_and_audit() 
             .any(|line| line.contains("cleanup_pending_reboot=true"))
     );
 }
+
+#[test]
+fn system_task_never_uses_environment_expansion_or_ambiguous_program_data() {
+    for invalid in [
+        r"C:\Temp\%USERPROFILE%",
+        r"C:\ProgramData:alias",
+        r"C:\ProgramData.",
+        r"C:\ProgramData \folder",
+        r"C:\\ProgramData",
+        r"C:\",
+    ] {
+        assert!(resolve_program_data_paths(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn enabling_guard_replaces_an_unverified_registered_action_with_the_known_helper() {
+    let exe = r"C:\ProgramData\DeckBoot\deckboot-helper.exe";
+    let (ops, _) = plan_task_toggle(TaskState::Registered { enabled: false }, exe, true).unwrap();
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op,TaskLifecycleOp::RegisterTask(spec)
+        if spec.exec_path == exe && spec.enabled && spec.exec_arguments=="boot-guard"))
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_scheduler_refuses_a_preexisting_non_directory_install_root() {
+    use deckboot_helper::windows::WindowsTaskSchedulerBackend;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("DeckBoot");
+    fs::write(&root, b"foreign").unwrap();
+    let backend = WindowsTaskSchedulerBackend::with_program_data_root(tmp.path().to_str().unwrap());
+    assert!(backend.install_paths().is_err());
+    assert_eq!(fs::read(&root).unwrap(), b"foreign");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_efi_source_requires_a_bounded_regular_file() {
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("staged.efi");
+    let payload = minimal_valid_uefi_pe(b"source");
+    fs::write(&source, &payload).unwrap();
+    let probe = deckboot_helper::windows::WindowsEspProbe::new();
+    let read = || probe.read_source_efi(source.to_str().unwrap());
+    assert_eq!(read().unwrap(), payload);
+    assert!(probe.read_source_efi(tmp.path().to_str().unwrap()).is_err());
+    fs::File::create(&source)
+        .unwrap()
+        .set_len(deckboot_helper::MAX_EFI_BYTES as u64 + 1)
+        .unwrap();
+    assert!(read().is_err());
+}

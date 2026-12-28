@@ -523,7 +523,9 @@ impl<P: HelperPlatform> HelperCore<P> {
             }
             return perform(&mut audit);
         };
-        ensure_private_dir(&dir)?;
+        self.platform()
+            .service()
+            .prepare_mutation_storage(&dir, action)?;
         let lock_path = dir.join("mutation.lock");
         check_private_path(&lock_path)?;
         let lock = OpenOptions::new()
