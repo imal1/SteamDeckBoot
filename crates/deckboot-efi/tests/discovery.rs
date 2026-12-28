@@ -1181,3 +1181,65 @@ fn uncertain_slot_markers_and_stray_steamcl_never_authorize_a_volume() {
         assert_eq!(report.volumes_excluded_ab_slot, 1);
     }
 }
+
+#[test]
+fn recheck_cloned_partuuid_does_not_autostart_by_enumeration_order() {
+    use boot_config::{BootConfig, LoadedConfig};
+    use deckboot_efi::menu::{MenuAction, MenuController};
+    let mut internal = FakeVolume::new(make_partition_meta(
+        (3, 23),
+        1,
+        make_guid(1),
+        Some("esp"),
+        PartitionTypeKind::EfiSystem,
+        false,
+    ));
+    internal.add_file(r"\EFI\Microsoft\Boot\bootmgfw.efi", valid_efi_app());
+    let mut usb = FakeVolume::new(make_partition_meta(
+        (3, 5),
+        1,
+        make_guid(1),
+        Some("esp"),
+        PartitionTypeKind::EfiSystem,
+        false,
+    ));
+    usb.add_file(r"\EFI\Microsoft\Boot\bootmgfw.efi", valid_efi_app());
+    let original = discover_targets(
+        &mut FakeBackend::new(vec![internal.clone()], vec![]),
+        ScanMode::Fast,
+        &DiscoveryOptions::default(),
+    );
+    let mut cfg = BootConfig {
+        default_target: Some(original.targets[0].id.clone()),
+        timeout_secs: 1,
+        ..Default::default()
+    };
+    for volumes in [vec![usb.clone(), internal.clone()], vec![internal, usb]] {
+        let now = discover_targets(
+            &mut FakeBackend::new(volumes, vec![]),
+            ScanMode::Fast,
+            &DiscoveryOptions::default(),
+        );
+        assert_eq!(now.targets.len(), 2);
+        assert_ne!(now.targets[0].id, now.targets[1].id);
+        for key in [
+            cfg.default_target.clone(),
+            None,
+            Some(now.targets[0].id.clone()),
+        ] {
+            cfg.default_target = key;
+            let mut ctrl =
+                MenuController::new(LoadedConfig::Graphical(cfg.clone()), now.clone(), true);
+            assert_eq!(ctrl.countdown_secs(), None);
+            assert!(!matches!(
+                ctrl.tick_countdown_second(),
+                MenuAction::BootTarget { .. }
+            ));
+            ctrl.handle_input(deckboot_efi::menu::MenuInputEvent::MoveDown);
+            assert!(
+                matches!(ctrl.handle_input(deckboot_efi::menu::MenuInputEvent::Confirm),MenuAction::BootTarget{target,..} if target.media==MediaKind::External)
+            );
+        }
+        cfg.default_target = Some(original.targets[0].id.clone());
+    }
+}

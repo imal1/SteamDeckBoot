@@ -514,3 +514,38 @@ fn display_failure_cancels_countdown_and_removes_the_stale_countdown_message() {
     assert!(text.contains("GOP output failed"));
     assert!(!text.contains("Auto-booting"));
 }
+
+#[test]
+fn recheck_retry_unplugged_during_deep_scan() {
+    let mut ctrl = MenuController::new(
+        LoadedConfig::Graphical(BootConfig::default()),
+        sample_report(ScanMode::Fast, true),
+        true,
+    );
+    assert!(ctrl.focus_retry(r"usb:\EFI\BOOT\BOOTX64.EFI"));
+    assert_eq!(
+        ctrl.handle_input(MenuInputEvent::DeepScan),
+        MenuAction::RequestDeepScan
+    );
+    ctrl.apply_discovery_report(sample_report(ScanMode::Deep, false));
+    let _ = ctrl.handle_input(MenuInputEvent::ToggleBootNext);
+    let result = ctrl.handle_input(MenuInputEvent::Confirm);
+    if let MenuAction::BootTarget {
+        target,
+        use_bootnext,
+    } = result
+    {
+        panic!(
+            "Started a different target {} via BootNext={use_bootnext}",
+            target.id
+        );
+    }
+    ctrl.handle_input(MenuInputEvent::MoveUp);
+    assert!(matches!(
+        ctrl.handle_input(MenuInputEvent::Confirm),
+        MenuAction::BootTarget {
+            use_bootnext: false,
+            ..
+        }
+    ));
+}

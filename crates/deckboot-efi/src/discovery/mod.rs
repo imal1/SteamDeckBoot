@@ -153,6 +153,13 @@ pub struct PartitionIdentity {
     pub device_path_text: Option<String>,
 }
 
+impl PartitionIdentity {
+    /// A GPT UUID present on more than one physical DevicePath in this scan.
+    pub(crate) fn has_cloned_guid(&self) -> bool {
+        self.part_uuid.is_some() && self.volume_key.contains('@')
+    }
+}
+
 /// A discovered, validated Stage-1 OS Loader (Boot Target).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BootTarget {

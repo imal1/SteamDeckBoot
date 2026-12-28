@@ -466,11 +466,15 @@ impl MenuController {
     /// Replaces the Boot Target list after a Fast or Deep discovery pass while preserving
     /// focus on the previously selected target when still present.
     pub fn apply_discovery_report(&mut self, report: DiscoveryReport) {
-        let prev_id = self.selected_target().map(|t| t.id.clone());
+        self.disable_countdown();
+        let previous = self
+            .selected_target()
+            .map(|t| (t.id.clone(), t.partition.device_path_bytes.clone()));
         self.last_scan_mode = report.scan_mode;
         self.targets = report.targets;
 
         if self.targets.is_empty() {
+            self.retry_missing |= previous.is_some();
             self.selected_index = 0;
             self.banner = Some(MenuBanner {
                 level: BannerLevel::Warning,
@@ -482,15 +486,19 @@ impl MenuController {
             return;
         }
 
-        if let Some(prev) = prev_id
-            && let Some(pos) = self
-                .targets
-                .iter()
-                .position(|t| t.id.eq_ignore_ascii_case(&prev))
+        if let Some((prev, path)) = &previous
+            && let Some(pos) = self.targets.iter().position(|t| {
+                t.id.eq_ignore_ascii_case(prev) && t.partition.device_path_bytes == *path
+            })
         {
             self.selected_index = pos;
         } else {
             self.selected_index = self.selected_index.min(self.targets.len() - 1);
+            if previous.is_some() || self.retry_missing {
+                self.retry_missing = true;
+                self.set_error_banner("Selected target unavailable - select another system");
+                return;
+            }
         }
 
         self.banner = Some(MenuBanner {
@@ -635,13 +643,16 @@ pub(crate) fn resolve_default_index(
     targets: &[BootTarget],
 ) -> Option<usize> {
     let Some(key) = config.and_then(|c| c.default_target.as_deref()) else {
-        return (!targets.is_empty()).then_some(0);
+        return targets
+            .first()
+            .filter(|t| !t.partition.has_cloned_guid())
+            .map(|_| 0);
     };
     let mut matches = targets.iter().enumerate().filter(|(_, t)| {
         t.id.eq_ignore_ascii_case(key) || (!key.contains(':') && t.label.eq_ignore_ascii_case(key))
     });
-    let (index, _) = matches.next()?;
-    matches.next().is_none().then_some(index)
+    let (index, target) = matches.next()?;
+    (matches.next().is_none() && !target.partition.has_cloned_guid()).then_some(index)
 }
 
 const fn map_target_kind(kind: TargetKind) -> BootTargetKind {

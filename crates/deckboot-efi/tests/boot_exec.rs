@@ -1105,3 +1105,40 @@ fn bootnext_reserves_missing_slots_and_preserves_failed_reference_cleanup() {
     assert!(report.removed_slots.is_empty());
     assert!(fw.get_var_raw(g, "Boot0082").is_some());
 }
+
+#[test]
+fn cloned_guid_does_not_reuse_another_disk_or_an_ambiguous_short_path() {
+    use deckboot_efi::boot_exec::{BootExecContext, BootNextSlotKind, prepare_bootnext};
+    let uuid = [0x11; 16];
+    let mut target = sample_target(
+        uuid,
+        "uuid",
+        "Windows",
+        r"\EFI\Microsoft\Boot\bootmgfw.efi",
+        deckboot_efi::discovery::MediaKind::External,
+    );
+    target.partition.volume_key = "uuid@123456789abcdef0".into();
+    target
+        .partition
+        .device_path_bytes
+        .splice(..0, [3, 5, 6, 0, 1, 0]);
+    let mut fw = FakeBootExecBackend::default();
+    for (name, prefix) in [("Boot0001", vec![]), ("Boot0002", vec![3, 5, 6, 0, 2, 0])] {
+        let mut hd = sample_gpt_part_dp(uuid);
+        hd.splice(..0, prefix);
+        let path = append_file_path_node_bytes(&hd, &target.file_path).unwrap();
+        fw.seed_var(
+            EFI_GLOBAL_VARIABLE_GUID,
+            name,
+            EFI_VARIABLE_NV_BS_RT,
+            EfiLoadOption::new_active("Windows", path, vec![])
+                .encode()
+                .unwrap(),
+        );
+    }
+    let result = prepare_bootnext(&mut fw, &target, &BootExecContext::new("0.1.0", 1)).unwrap();
+    assert!(matches!(
+        result.slot_kind,
+        BootNextSlotKind::EphemeralSlot { .. }
+    ));
+}

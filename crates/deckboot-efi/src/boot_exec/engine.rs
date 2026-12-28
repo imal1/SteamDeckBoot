@@ -724,6 +724,9 @@ fn load_option_matches_target(
     if opt.attributes & boot_config::boot_option::LOAD_OPTION_ACTIVE == 0 {
         return false;
     }
+    if target.partition.has_cloned_guid() {
+        return !full_device_path.is_empty() && opt.file_path_list == full_device_path;
+    }
     let (opt_uuid, opt_path) = extract_load_option_gpt_uuid_and_path(&opt.file_path_list);
     if let (Some(opt_guid), Some(target_guid), Some(raw_opt_path)) =
         (opt_uuid, target.partition.part_uuid, opt_path)

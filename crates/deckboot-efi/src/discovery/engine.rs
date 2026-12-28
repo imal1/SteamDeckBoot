@@ -1,4 +1,4 @@
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -77,10 +77,21 @@ pub fn discover_targets<B: DiscoveryBackend>(
     // Pre-pass: identify physical disks that carry a GPT `esp` (EFI System Partition) so
     // sibling non-ESP `efi-*` slot partitions can be recognized reliably.
     let mut hosts = BTreeSet::new();
+    let mut paths_by_uuid = BTreeMap::new();
+    let mut cloned = BTreeSet::new();
     let mut disks_with_esp: BTreeSet<Vec<u8>> = BTreeSet::new();
     for vol in &volumes {
         let meta = vol.metadata();
         let dp_facts = inspect_device_path(&meta.device_path_bytes);
+        if let Some(uuid) = meta
+            .part_uuid
+            .or_else(|| dp_facts.hard_drive.and_then(|hd| hd.gpt_part_uuid))
+            && paths_by_uuid
+                .insert(uuid, meta.device_path_bytes.clone())
+                .is_some_and(|prior| prior != meta.device_path_bytes)
+        {
+            cloned.insert(uuid);
+        }
         if meta.is_internal_esp() {
             hosts.insert(meta.device_path_bytes.clone());
         }
@@ -98,7 +109,19 @@ pub fn discover_targets<B: DiscoveryBackend>(
         volumes_inspected += 1;
         let meta = vol.metadata().clone();
         let dp_facts = inspect_device_path(&meta.device_path_bytes);
-        let partition = build_partition_identity(vol_idx, &meta, &dp_facts);
+        let mut partition = build_partition_identity(vol_idx, &meta, &dp_facts);
+        if partition
+            .part_uuid
+            .is_some_and(|uuid| cloned.contains(&uuid))
+        {
+            // A duplicate GPT identifier cannot safely select a physical volume. Keep
+            // each real device available for manual boot using its full DevicePath.
+            partition.volume_key = format!(
+                "{}@{:016x}",
+                partition.volume_key,
+                fnv1a_64(&meta.device_path_bytes)
+            );
+        }
         let media = classify_media_kind(dp_facts.bus_hint, meta.is_removable);
         let has_sibling_esp =
             !dp_facts.disk_prefix.is_empty() && disks_with_esp.contains(&dp_facts.disk_prefix);
@@ -792,7 +815,7 @@ fn is_deckboot_self_path(
         return true;
     }
     if let Some((Some(self_vol), self_path)) = self_key
-        && self_vol == volume_key
+        && self_vol == volume_key.split('@').next().unwrap_or(volume_key)
         && canonical_path_key == self_path
     {
         return true;
