@@ -91,6 +91,11 @@ impl MenuController {
                 level: BannerLevel::Warning,
                 text: String::from("No Boot Targets discovered - press [R] to Deep Scan"),
             })
+        } else if let Some(secs) = countdown_secs {
+            Some(MenuBanner {
+                level: BannerLevel::Info,
+                text: format_countdown_banner(&report.targets[selected_index].label, secs),
+            })
         } else {
             Some(MenuBanner {
                 level: BannerLevel::Info,
@@ -190,6 +195,49 @@ impl MenuController {
         });
     }
 
+    /// Configures active countdown seconds (refreshes the live countdown banner when active).
+    /// Never activates countdown in ASCII emergency mode or with zero targets.
+    pub fn set_countdown_secs(&mut self, secs: Option<u16>) {
+        if self.is_emergency_ascii() || self.targets.is_empty() {
+            self.countdown_secs = None;
+            return;
+        }
+        match secs {
+            Some(n) if n > 0 => {
+                self.countdown_secs = Some(n);
+                if let Some(target) = self.selected_target() {
+                    self.banner = Some(MenuBanner {
+                        level: BannerLevel::Info,
+                        text: format_countdown_banner(&target.label, n),
+                    });
+                }
+            }
+            _ => {
+                self.disable_countdown();
+            }
+        }
+    }
+
+    /// Disables auto-boot countdown without replacing non-countdown banners.
+    pub fn disable_countdown(&mut self) {
+        let had = self.countdown_secs.take().is_some();
+        if had
+            && self
+                .banner
+                .as_ref()
+                .is_some_and(|b| b.text.starts_with("Auto-booting "))
+        {
+            self.banner = Some(MenuBanner {
+                level: BannerLevel::Info,
+                text: format!(
+                    "{} scan complete: {} Boot Target(s)",
+                    scan_mode_title(self.last_scan_mode),
+                    self.targets.len()
+                ),
+            });
+        }
+    }
+
     /// Displays an error banner (e.g. synchronous Chainload error from `#6`).
     pub fn set_error_banner(&mut self, message: impl Into<String>) {
         self.countdown_secs = None;
@@ -231,16 +279,29 @@ impl MenuController {
             }
             return MenuAction::Redraw;
         }
-        self.countdown_secs = Some(remaining - 1);
+        let next_secs = remaining - 1;
+        self.countdown_secs = Some(next_secs);
+        if let Some(target) = self.selected_target() {
+            self.banner = Some(MenuBanner {
+                level: BannerLevel::Info,
+                text: format_countdown_banner(&target.label, next_secs),
+            });
+        }
         MenuAction::Redraw
     }
 
     /// Applies one normalized input event and returns the resulting [`MenuAction`].
+    ///
+    /// While an automatic countdown is running, **any** input event cancels the countdown
+    /// immediately without executing an unwanted boot or firmware reboot (`#8`).
     pub fn handle_input(&mut self, event: MenuInputEvent) -> MenuAction {
         let had_countdown = self.countdown_secs.take().is_some();
 
         match event {
             MenuInputEvent::MoveUp => {
+                if had_countdown {
+                    self.set_countdown_cancelled_banner();
+                }
                 if self.targets.is_empty() {
                     return if had_countdown {
                         MenuAction::Redraw
@@ -256,6 +317,9 @@ impl MenuController {
                 MenuAction::Redraw
             }
             MenuInputEvent::MoveDown => {
+                if had_countdown {
+                    self.set_countdown_cancelled_banner();
+                }
                 if self.targets.is_empty() {
                     return if had_countdown {
                         MenuAction::Redraw
@@ -267,6 +331,9 @@ impl MenuController {
                 MenuAction::Redraw
             }
             MenuInputEvent::SelectIndex(idx) => {
+                if had_countdown {
+                    self.set_countdown_cancelled_banner();
+                }
                 if idx < self.targets.len() && idx != self.selected_index {
                     self.selected_index = idx;
                     MenuAction::Redraw
@@ -277,16 +344,27 @@ impl MenuController {
                 }
             }
             MenuInputEvent::ActivateIndex(idx) => {
+                if had_countdown {
+                    if idx < self.targets.len() {
+                        self.selected_index = idx;
+                    }
+                    self.set_countdown_cancelled_banner();
+                    return MenuAction::Redraw;
+                }
                 if idx < self.targets.len() {
                     self.selected_index = idx;
                     self.confirm_selected()
-                } else if had_countdown {
-                    MenuAction::Redraw
                 } else {
                     MenuAction::None
                 }
             }
-            MenuInputEvent::Confirm => self.confirm_selected(),
+            MenuInputEvent::Confirm => {
+                if had_countdown {
+                    self.set_countdown_cancelled_banner();
+                    return MenuAction::Redraw;
+                }
+                self.confirm_selected()
+            }
             MenuInputEvent::DeepScan => {
                 self.banner = Some(MenuBanner {
                     level: BannerLevel::Info,
@@ -324,6 +402,10 @@ impl MenuController {
                 MenuAction::Redraw
             }
             MenuInputEvent::EnterBios => {
+                if had_countdown {
+                    self.set_countdown_cancelled_banner();
+                    return MenuAction::Redraw;
+                }
                 self.banner = Some(MenuBanner {
                     level: BannerLevel::Info,
                     text: String::from("Requesting reboot into UEFI Firmware Setup (BIOS)..."),
@@ -332,10 +414,7 @@ impl MenuController {
             }
             MenuInputEvent::CancelCountdown => {
                 if had_countdown {
-                    self.banner = Some(MenuBanner {
-                        level: BannerLevel::Info,
-                        text: String::from("Auto-boot countdown cancelled"),
-                    });
+                    self.set_countdown_cancelled_banner();
                     MenuAction::Redraw
                 } else {
                     MenuAction::None
@@ -459,6 +538,13 @@ impl MenuController {
         }
     }
 
+    fn set_countdown_cancelled_banner(&mut self) {
+        self.banner = Some(MenuBanner {
+            level: BannerLevel::Info,
+            text: String::from("Auto-boot countdown cancelled"),
+        });
+    }
+
     fn confirm_selected(&mut self) -> MenuAction {
         let Some(target) = self.selected_target().cloned() else {
             self.banner = Some(MenuBanner {
@@ -473,6 +559,10 @@ impl MenuController {
             use_bootnext,
         }
     }
+}
+
+fn format_countdown_banner(target_label: &str, secs: u16) -> String {
+    format!("Auto-booting {target_label} in {secs}s - press any key to cancel")
 }
 
 fn resolve_default_index(config: Option<&BootConfig>, targets: &[BootTarget]) -> usize {

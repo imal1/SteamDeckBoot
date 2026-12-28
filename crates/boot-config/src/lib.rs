@@ -5,6 +5,7 @@ extern crate alloc;
 pub mod boot_option;
 pub mod config;
 pub mod handoff;
+pub mod state;
 
 use alloc::format;
 use alloc::string::String;
@@ -12,6 +13,12 @@ use alloc::string::String;
 pub use config::{
     BootConfig, CONFIG_SCHEMA_VERSION, ConfigError, HOST_ESP_CONFIG_PATH, LoadedConfig,
     MAX_CONFIG_BYTES, RotationSetting, ThemeColor, ThemeConfig, UEFI_CONFIG_PATH,
+};
+pub use state::{
+    BootLoopState, BootLoopStateStatus, FLAG_AUTO_COUNTDOWN, FLAG_BOOTNEXT_PATH,
+    FLAG_GUARDED_TARGET, FLAG_SYNC_START_FAILED, HOST_ESP_STATE_PATH, STATE_BIN_SIZE, STATE_MAGIC,
+    STATE_VERSION, StateBinError, TARGET_ID_PREVIEW_MAX_BYTES, UEFI_STATE_PATH, crc32_ieee,
+    hash_target_id,
 };
 
 /// Canonical product identifier locked by ADR-0008.
