@@ -1704,6 +1704,23 @@ fn interrupted_rollback_is_detected_after_restart_and_resumes_only_with_confirma
         .lock()
         .unwrap()
         .push(valid_host_esp());
+    let marker = restarted
+        .platform()
+        .esp()
+        .read_deckboot_file(&valid_host_esp(), boot_config::ROLLBACK_MARKER)
+        .unwrap();
+    assert_eq!(marker.as_deref(), Some(snapshot.snapshot_id.as_bytes()));
+    assert!(restarted.write_config("schema_version = 1\n").is_err());
+    assert!(restarted.set_boot_guard(true).is_err());
+    assert!(restarted.create_snapshot(None).is_err());
+    assert!(restarted.repair_steamos_entry(true).is_err());
+    assert!(
+        restarted
+            .uninstall(deckboot_helper::UninstallRequest {
+                keep_snapshots: false
+            })
+            .is_err()
+    );
     let report = restarted.run_diagnostics().unwrap();
     assert!(report.findings.iter().any(|finding| finding.risk
         == DiagnosticRisk::RequiresConfirmation
@@ -1733,6 +1750,12 @@ fn interrupted_rollback_is_detected_after_restart_and_resumes_only_with_confirma
         .rollback_snapshot(&snapshot.snapshot_id, true)
         .unwrap();
     assert_eq!(report.restored_config_sha256, snapshot.config_sha256);
+    assert!(
+        files
+            .read_deckboot_file(&valid_host_esp(), boot_config::ROLLBACK_MARKER)
+            .unwrap()
+            .is_none()
+    );
     assert!(restarted.run_diagnostics().unwrap().healthy);
 }
 
@@ -2216,4 +2239,73 @@ fn disable_guard_stops_service_on_invalid_or_unavailable_host_config() {
             false
         );
     }
+}
+
+#[test]
+fn rollback_reconciles_local_guard_with_service_preserving_other_os_and_comments() {
+    let tmp = TempDir::new().unwrap();
+    let (core, _) = setup_healthy_installed_platform(tmp.path());
+    let local = format!(r"{HOST_ESP_UUID}:\EFI\STEAMOS\STEAMCL.EFI");
+    let other = format!(r"{HOST_ESP_UUID}:\EFI\MICROSOFT\BOOT\BOOTMGFW.EFI");
+    for enabled in [false, true] {
+        core.set_boot_guard(!enabled).unwrap();
+        core.write_config(&format!("schema_version = 1\n# test preserved\ntimeout_secs = 5\nboot_guard_targets = ['{other}']\n")).unwrap();
+        let snapshot = core.create_snapshot(None).unwrap();
+        core.set_boot_guard(enabled).unwrap();
+        core.write_config("schema_version = 1\ntimeout_secs = 12\n")
+            .unwrap();
+        let result = core.rollback_snapshot(&snapshot.snapshot_id, true).unwrap();
+        let bytes = core
+            .platform()
+            .esp()
+            .read_deckboot_file(&valid_host_esp(), DECKBOOT_CONFIG_FILENAME)
+            .unwrap()
+            .unwrap();
+        let config = boot_config::BootConfig::from_toml_bytes(&bytes).unwrap();
+        assert_eq!(config.is_boot_guard_target(&local), enabled);
+        assert!(config.is_boot_guard_target(&other));
+        assert_eq!(config.timeout_secs, 5);
+        assert_eq!(result.restored_config_sha256, Some(sha256_hex(&bytes)));
+        assert!(String::from_utf8_lossy(&bytes).contains("# test preserved"));
+    }
+}
+
+#[test]
+fn rollback_does_not_promote_recycled_native_slots_or_fill_dangling_references() {
+    let tmp = TempDir::new().unwrap();
+    let (core, _) = setup_healthy_installed_platform(tmp.path());
+    let fw = core.platform().firmware();
+    let own = core.status().unwrap().deckboot_boot_num.unwrap();
+    fw.set_boot_entry(
+        5,
+        &load_option_for(
+            "Windows",
+            HOST_ESP_UUID,
+            r"\EFI\Microsoft\Boot\bootmgfw.efi",
+        ),
+    );
+    fw.set_boot_order(&[own, 1, 5]);
+    let snapshot = core.create_snapshot(None).unwrap();
+    fw.set_boot_entry(
+        1,
+        &load_option_for("Shell", HOST_ESP_UUID, r"\EFI\tools\shellx64.efi"),
+    );
+    fw.set_boot_order(&[own, 5, 1]);
+    let result = core.rollback_snapshot(&snapshot.snapshot_id, true).unwrap();
+    assert_eq!(result.boot_order, [own, 5, 1]);
+    fw.delete_var(EFI_GLOBAL_VARIABLE_GUID_STR, &format_boot_var_name(own))
+        .unwrap();
+    fw.set(
+        EFI_GLOBAL_VARIABLE_GUID_STR,
+        "BootNext",
+        EFI_VARIABLE_NV_BS_RT,
+        own.to_le_bytes().to_vec(),
+    );
+    let restored = core.rollback_snapshot(&snapshot.snapshot_id, true).unwrap();
+    assert_ne!(restored.deckboot_boot_num, own);
+    assert!(
+        fw.read_var(EFI_GLOBAL_VARIABLE_GUID_STR, &format_boot_var_name(own))
+            .unwrap()
+            .is_none()
+    );
 }

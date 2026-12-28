@@ -117,10 +117,11 @@ impl DiagnosticsReport {
 /// Reads UEFI `BootNext` (`u16`) if currently set in NVRAM.
 pub(crate) fn read_boot_next(fw: &impl FirmwareBackend) -> Result<Option<u16>, HelperError> {
     match fw.read_var(EFI_GLOBAL_VARIABLE_GUID_STR, "BootNext")? {
-        Some(rec) => match decode_boot_next(&rec.data) {
-            Ok(num) => Ok(Some(num)),
-            Err(_) => Ok(None),
-        },
+        Some(rec) => decode_boot_next(&rec.data)
+            .map(Some)
+            .map_err(|_| HelperError::FirmwareIo {
+                detail: "invalid BootNext reference".into(),
+            }),
         None => Ok(None),
     }
 }
@@ -191,7 +192,7 @@ pub fn run_efi_diagnostics<P: HelperPlatform>(
 
     let mut findings = Vec::new();
 
-    if let Some(id) = crate::snapshots::pending_rollback(core)? {
+    if let Some(id) = crate::snapshots::pending_rollback(core, selected_esp.as_ref())? {
         findings.push(DiagnosticFinding {
             code: DiagnosticCode::SnapshotRollbackInterrupted,
             risk: DiagnosticRisk::RequiresConfirmation,

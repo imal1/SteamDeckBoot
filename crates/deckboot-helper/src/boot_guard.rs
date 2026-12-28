@@ -428,6 +428,7 @@ pub(crate) fn repair_steamos_boot_entry<P: HelperPlatform>(
     let candidates = core.platform().probe().probe_esp_candidates()?;
     let esp =
         select_host_esp(&candidates).map_err(|detail| HelperError::HostEspInvalid { detail })?;
+    crate::snapshots::require_committed(core, &esp)?;
 
     // Read-only verification of \EFI\steamos\steamcl.efi (strictly zero overwrite!).
     let steamcl_bytes = match core

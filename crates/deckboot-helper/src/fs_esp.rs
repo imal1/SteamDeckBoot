@@ -163,7 +163,9 @@ impl EspBackend for FsEspBackend {
     fn remove_deckboot_file(&self, esp: &HostEspCandidate, name: &str) -> Result<(), HelperError> {
         if !matches!(
             name,
-            crate::DECKBOOT_EFI_FILENAME | crate::DECKBOOT_CONFIG_FILENAME
+            crate::DECKBOOT_EFI_FILENAME
+                | crate::DECKBOOT_CONFIG_FILENAME
+                | boot_config::ROLLBACK_MARKER
         ) {
             return Err(HelperError::StorageIo {
                 detail: "unexpected rollback filename".into(),

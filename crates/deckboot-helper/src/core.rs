@@ -163,6 +163,9 @@ impl<P: HelperPlatform> HelperCore<P> {
         let selected_esp = select_host_esp(&candidates);
         let host_esp = match &selected_esp {
             Ok(cand) => {
+                if let Err(err) = crate::snapshots::require_committed(self, cand) {
+                    blockers.push(err.to_string());
+                }
                 if cand.free_bytes < MIN_ESP_FREE_BYTES {
                     blockers.push(format!(
                         "Host ESP ({}) has insufficient free space: {} bytes free, require at least {} bytes",
@@ -276,6 +279,7 @@ impl<P: HelperPlatform> HelperCore<P> {
             let candidates = self.platform.probe().probe_esp_candidates()?;
             let esp = select_host_esp(&candidates)
                 .map_err(|detail| HelperError::HostEspInvalid { detail })?;
+            crate::snapshots::require_committed(self, &esp)?;
             if esp.free_bytes < MIN_ESP_FREE_BYTES {
                 return Err(HelperError::EspInsufficientSpace {
                     available_bytes: esp.free_bytes,
@@ -425,6 +429,7 @@ impl<P: HelperPlatform> HelperCore<P> {
         self.audited("uninstall", |audit| {
         let candidates = self.platform.probe().probe_esp_candidates()?;
         let esp = select_host_esp(&candidates).map_err(|detail|HelperError::HostEspInvalid {detail})?;
+        crate::snapshots::require_committed(self,&esp)?;
         let fw = self.platform.firmware();
         let entries = enumerate_boot_entries(fw,Some(&esp))?;
         let native_nums = verified_native_slots(self.platform.esp(),&esp,&entries);
@@ -527,6 +532,7 @@ impl<P: HelperPlatform> HelperCore<P> {
                 let candidates = self.platform.probe().probe_esp_candidates()?;
                 let esp = select_host_esp(&candidates)
                     .map_err(|detail| HelperError::HostEspInvalid { detail })?;
+                crate::snapshots::require_committed(self, &esp)?;
                 let previous = self
                     .platform
                     .esp()
@@ -598,6 +604,7 @@ impl<P: HelperPlatform> HelperCore<P> {
             let candidates = self.platform.probe().probe_esp_candidates()?;
             let esp = select_host_esp(&candidates)
                 .map_err(|detail| HelperError::HostEspInvalid { detail })?;
+            crate::snapshots::require_committed(self, &esp)?;
 
             let config = guard_config::<P>(
                 &esp,
