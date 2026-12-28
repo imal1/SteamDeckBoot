@@ -13,13 +13,13 @@ use crate::{FrameSurface, RenderError, RgbaColor};
 
 const KAPPA: f32 = 0.552_284_8;
 
-struct TinySkiaPainter<'a> {
+pub(crate) struct TinySkiaPainter<'a> {
     pixmap: PixmapMut<'a>,
     mask: Option<&'a Mask>,
 }
 
 impl<'a> TinySkiaPainter<'a> {
-    fn new(pixmap: PixmapMut<'a>, mask: Option<&'a Mask>) -> Self {
+    pub(crate) fn new(pixmap: PixmapMut<'a>, mask: Option<&'a Mask>) -> Self {
         Self { pixmap, mask }
     }
 }

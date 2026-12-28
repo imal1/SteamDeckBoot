@@ -2,8 +2,15 @@
 
 extern crate alloc;
 
+pub mod config;
+
 use alloc::format;
 use alloc::string::String;
+
+pub use config::{
+    BootConfig, CONFIG_SCHEMA_VERSION, ConfigError, HOST_ESP_CONFIG_PATH, LoadedConfig,
+    MAX_CONFIG_BYTES, RotationSetting, ThemeColor, ThemeConfig, UEFI_CONFIG_PATH,
+};
 
 /// Canonical product identifier locked by ADR-0008.
 pub const PRODUCT_NAME: &str = "DeckBoot";
