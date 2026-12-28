@@ -352,6 +352,7 @@ impl ServiceBackend for TestService {
             });
         }
         Ok(RemovedServiceInfo {
+            cleanup_pending_reboot: false,
             removed_units: vec!["deckboot-guard.service".to_string()],
             removed_helper_dir: !keep_snapshots,
             snapshots_preserved: keep_snapshots,

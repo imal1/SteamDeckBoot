@@ -301,6 +301,7 @@ impl ServiceBackend for RecordingService {
         *self.guard_enabled.lock().unwrap() = false;
         *self.last_keep_snapshots.lock().unwrap() = Some(keep_snapshots);
         Ok(RemovedServiceInfo {
+            cleanup_pending_reboot: false,
             removed_units: vec![
                 "deckboot-guard.service".to_string(),
                 "deckboot-helper.socket".to_string(),

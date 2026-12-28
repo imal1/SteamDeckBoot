@@ -190,6 +190,7 @@ impl ServiceBackend for MockService {
     ) -> Result<RemovedServiceInfo, HelperError> {
         *self.guard_enabled.lock().unwrap() = false;
         Ok(RemovedServiceInfo {
+            cleanup_pending_reboot: false,
             removed_units: vec!["deckboot-helper.socket".to_string()],
             removed_helper_dir: !keep_snapshots,
             snapshots_preserved: keep_snapshots,

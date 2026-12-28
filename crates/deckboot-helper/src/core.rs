@@ -529,9 +529,10 @@ impl<P: HelperPlatform> HelperCore<P> {
             removed_esp_dir,
             removed_units: removed_svc.removed_units,
             removed_helper_dir: removed_svc.removed_helper_dir,
+            cleanup_pending_reboot: removed_svc.cleanup_pending_reboot,
             snapshots_preserved: removed_svc.snapshots_preserved,
         };
-        audit.record(format!("service:remove:{:?}:keep_snapshots={}", report.removed_units, report.snapshots_preserved))?;
+        audit.record(format!("service:remove:{:?}:keep_snapshots={}:removed_helper_dir={}:cleanup_pending_reboot={}", report.removed_units, report.snapshots_preserved, report.removed_helper_dir, report.cleanup_pending_reboot))?;
         Ok(report)
         })
     }

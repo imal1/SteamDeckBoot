@@ -805,6 +805,7 @@ impl FirmwareBackend for MockWindowsFirmware {
 }
 
 struct MockWindowsService {
+    schedule_on_reboot: Mutex<bool>,
     base_dir: PathBuf,
     task_state: Mutex<TaskState>,
     registered_spec: Mutex<Option<BootGuardTaskSpec>>,
@@ -815,6 +816,7 @@ impl MockWindowsService {
     fn new(base_dir: PathBuf, timeline: Arc<Mutex<Vec<String>>>) -> Self {
         Self {
             base_dir,
+            schedule_on_reboot: Mutex::new(false),
             task_state: Mutex::new(TaskState::Absent),
             registered_spec: Mutex::new(None),
             timeline,
@@ -951,6 +953,8 @@ impl ServiceBackend for MockWindowsService {
             let _ = fs::remove_file(self.base_dir.join(WINDOWS_HELPER_EXE_NAME));
             let _ = fs::remove_dir_all(self.base_dir.join("state"));
             (false, true)
+        } else if *self.schedule_on_reboot.lock().unwrap() {
+            (false, false)
         } else if self.base_dir.exists() {
             fs::remove_dir_all(&self.base_dir).map_err(|e| HelperError::ServiceIo {
                 detail: e.to_string(),
@@ -961,6 +965,7 @@ impl ServiceBackend for MockWindowsService {
         };
 
         Ok(RemovedServiceInfo {
+            cleanup_pending_reboot: *self.schedule_on_reboot.lock().unwrap(),
             removed_units: if had_task {
                 vec![WINDOWS_TASK_FULL_PATH.to_string()]
             } else {
@@ -1632,4 +1637,36 @@ fn windows_preflight_does_not_promote_another_esp_when_same_disk_metadata_is_unc
             assert!(!preflight.ok && preflight.host_esp.is_none());
         }
     }
+}
+
+#[test]
+fn windows_deferred_uninstall_distinguishes_pending_reboot_in_reply_and_audit() {
+    let tmp = TempDir::new().unwrap();
+    let (platform, _, staged_efi) = setup_dual_boot_windows_env(&tmp);
+    let core = HelperCore::new(platform);
+    core.install(InstallRequest {
+        efi_source_path: staged_efi.to_string_lossy().into_owned(),
+        enable_boot_guard: true,
+        initial_config_toml: None,
+    })
+    .unwrap();
+    *core.platform().service.schedule_on_reboot.lock().unwrap() = true;
+    let report = core
+        .uninstall(UninstallRequest {
+            keep_snapshots: false,
+        })
+        .unwrap();
+    assert!(!report.removed_helper_dir);
+    assert!(core.platform().service.base_dir.exists());
+    assert_eq!(
+        serde_json::to_value(&report).unwrap()["cleanup_pending_reboot"],
+        true
+    );
+    let audit = core.read_audit_log(Some(1)).unwrap();
+    assert!(
+        audit.records[0]
+            .changes
+            .iter()
+            .any(|line| line.contains("cleanup_pending_reboot=true"))
+    );
 }

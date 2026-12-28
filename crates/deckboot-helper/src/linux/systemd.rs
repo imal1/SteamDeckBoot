@@ -345,6 +345,7 @@ impl ServiceBackend for SteamOsServiceBackend {
         };
 
         Ok(RemovedServiceInfo {
+            cleanup_pending_reboot: false,
             removed_units,
             removed_helper_dir,
             snapshots_preserved,

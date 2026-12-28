@@ -5,7 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, RPC_E_CHANGED_MODE, VARIANT_BOOL,
+    ERROR_DIR_NOT_EMPTY, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, RPC_E_CHANGED_MODE,
+    VARIANT_BOOL,
 };
 use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 use windows::Win32::System::Com::{
@@ -147,8 +148,19 @@ impl ServiceBackend for WindowsTaskSchedulerBackend {
         let (ops, _) = plan_task_uninstall(current);
         execute_task_ops(&ops)?;
 
-        let (removed_helper_dir, snapshots_preserved) =
-            cleanup_helper_files(&paths, keep_snapshots)?;
+        let (removed_helper_dir, snapshots_preserved, cleanup_pending_reboot) =
+            cleanup_helper_files(
+                &paths,
+                keep_snapshots,
+                |path| fs::remove_file(path),
+                schedule_delete_on_reboot,
+            )
+            .map_err(|err| HelperError::ServiceIo {
+                detail: format!(
+                    "Boot Guard task removed={had_task}, cleanup incomplete at '{}': {err}",
+                    paths.base_dir
+                ),
+            })?;
 
         Ok(RemovedServiceInfo {
             removed_units: if had_task {
@@ -158,6 +170,7 @@ impl ServiceBackend for WindowsTaskSchedulerBackend {
             },
             removed_helper_dir,
             snapshots_preserved,
+            cleanup_pending_reboot,
         })
     }
 
@@ -219,53 +232,66 @@ fn deploy_helper_binary_and_dirs(paths: &WindowsInstallPaths) -> Result<(), Help
 fn cleanup_helper_files(
     paths: &WindowsInstallPaths,
     keep_snapshots: bool,
-) -> Result<(bool, bool), HelperError> {
+    remove_helper: impl FnOnce(&Path) -> std::io::Result<()>,
+    mut schedule: impl FnMut(&Path) -> Result<(), HelperError>,
+) -> Result<(bool, bool, bool), HelperError> {
     let base_dir = Path::new(&paths.base_dir);
     let helper_exe = Path::new(&paths.helper_exe);
-    let state_dir = Path::new(&paths.state_dir);
     let snapshots_dir = Path::new(&paths.snapshots_dir);
-
-    if keep_snapshots && snapshots_dir.exists() {
-        remove_or_schedule_exe_delete(helper_exe)?;
-        if state_dir.exists() {
-            fs::remove_dir_all(state_dir).map_err(|e| HelperError::ServiceIo {
-                detail: format!("failed to remove '{}': {e}", state_dir.display()),
+    let inspect_error = |err| HelperError::ServiceIo {
+        detail: format!("failed to inspect '{}': {err}", base_dir.display()),
+    };
+    if !base_dir.try_exists().map_err(inspect_error)? {
+        return Ok((false, false, false));
+    }
+    let preserve = keep_snapshots && snapshots_dir.try_exists().map_err(inspect_error)?;
+    for dir in [Path::new(&paths.state_dir), snapshots_dir] {
+        if preserve && dir == snapshots_dir {
+            continue;
+        }
+        if let Err(err) = fs::remove_dir_all(dir)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(HelperError::ServiceIo {
+                detail: format!("failed to remove '{}': {err}", dir.display()),
+            });
+        }
+    }
+    let mut deferred = false;
+    if let Err(err) = remove_helper(helper_exe)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        schedule(helper_exe)?;
+        deferred = true;
+    }
+    if preserve {
+        return Ok((false, true, deferred));
+    }
+    match fs::remove_dir(base_dir) {
+        Ok(()) => Ok((true, false, deferred)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((false, false, deferred)),
+        Err(e) => {
+            // MoveFileExW removes a directory at restart only if its children are gone.
+            // Queue the directory last and never report unscheduled leftovers as removed.
+            for entry in fs::read_dir(base_dir).map_err(inspect_error)? {
+                let path = entry.map_err(inspect_error)?.path();
+                if !deferred || path != helper_exe {
+                    return Err(HelperError::ServiceIo {
+                        detail: format!(
+                            "unscheduled leftover '{}' after cleanup: {e}",
+                            path.display()
+                        ),
+                    });
+                }
+            }
+            schedule(base_dir).map_err(|err| HelperError::ServiceIo {
+                detail: format!(
+                    "directory '{}' remains, helper pending reboot={deferred}: {err}",
+                    base_dir.display()
+                ),
             })?;
+            Ok((false, false, true))
         }
-        return Ok((false, true));
-    }
-
-    if !base_dir.exists() {
-        return Ok((false, false));
-    }
-
-    if state_dir.exists() {
-        let _ = fs::remove_dir_all(state_dir);
-    }
-    if snapshots_dir.exists() {
-        let _ = fs::remove_dir_all(snapshots_dir);
-    }
-    remove_or_schedule_exe_delete(helper_exe)?;
-
-    match fs::remove_dir_all(base_dir) {
-        Ok(()) => Ok((true, false)),
-        Err(_) => {
-            // If `deckboot-helper.exe` was self-uninstalling and scheduled via MOVEFILE_DELAY_UNTIL_REBOOT,
-            // also schedule the empty base directory for reboot cleanup.
-            let _ = schedule_delete_on_reboot(base_dir);
-            Ok((true, false))
-        }
-    }
-}
-
-fn remove_or_schedule_exe_delete(exe_path: &Path) -> Result<(), HelperError> {
-    if !exe_path.exists() {
-        return Ok(());
-    }
-    match fs::remove_file(exe_path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => schedule_delete_on_reboot(exe_path),
     }
 }
 
@@ -416,8 +442,12 @@ fn execute_task_ops(ops: &[TaskLifecycleOp]) -> Result<(), HelperError> {
                     && let Err(e) = unsafe { root.DeleteFolder(&BSTR::from(rel_name), 0) }
                     && !is_win_not_found(&e)
                 {
-                    // Folder may contain user-added tasks; do not fail uninstall if non-empty.
-                    let _ = e;
+                    // Preserve nonempty task folders that contain user-added tasks.
+                    if e.code() != ERROR_DIR_NOT_EMPTY.to_hresult() {
+                        return Err(HelperError::ServiceIo {
+                            detail: format!("ITaskFolder::DeleteFolder({folder_path}) failed: {e}"),
+                        });
+                    }
                 }
             }
         }
@@ -646,4 +676,76 @@ fn register_boot_guard_task(
     })?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_reports_delayed_files_and_directory_scheduling_failures() {
+        for fault in ["none", "exe", "dir", "leftover", "preserve", "immediate"] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let paths = resolve_program_data_paths(tmp.path().to_str().unwrap()).unwrap();
+            fs::create_dir_all(&paths.state_dir).unwrap();
+            fs::create_dir_all(&paths.snapshots_dir).unwrap();
+            fs::write(&paths.helper_exe, b"test").unwrap();
+            let extra = Path::new(&paths.base_dir).join("unexpected");
+            if fault == "leftover" {
+                fs::write(&extra, b"in use").unwrap();
+            }
+            let mut scheduled = Vec::new();
+            let result = cleanup_helper_files(
+                &paths,
+                fault == "preserve",
+                |path| {
+                    if fault == "immediate" {
+                        fs::remove_file(path)
+                    } else {
+                        Err(std::io::ErrorKind::PermissionDenied.into())
+                    }
+                },
+                |path| {
+                    scheduled.push(path.to_path_buf());
+                    if (fault == "exe" && path == Path::new(&paths.helper_exe))
+                        || (fault == "dir" && path == Path::new(&paths.base_dir))
+                    {
+                        return Err(HelperError::ServiceIo {
+                            detail: format!("cannot queue '{}'", path.display()),
+                        });
+                    }
+                    Ok(())
+                },
+            );
+            match fault {
+                "exe" => assert!(result.unwrap_err().to_string().contains(&paths.helper_exe)),
+                "dir" => assert!(result.unwrap_err().to_string().contains(&paths.base_dir)),
+                "leftover" => {
+                    assert!(result.unwrap_err().to_string().contains("unexpected"));
+                    assert!(extra.exists());
+                    assert_eq!(scheduled.len(), 1);
+                }
+                "preserve" => {
+                    assert_eq!(result.unwrap(), (false, true, true));
+                    assert_eq!(scheduled.len(), 1);
+                    assert!(Path::new(&paths.snapshots_dir).exists());
+                }
+                "immediate" => {
+                    assert_eq!(result.unwrap(), (true, false, false));
+                    assert!(scheduled.is_empty());
+                    assert!(!Path::new(&paths.base_dir).exists());
+                }
+                _ => {
+                    assert_eq!(result.unwrap(), (false, false, true));
+                    assert_eq!(
+                        scheduled,
+                        [
+                            PathBuf::from(&paths.helper_exe),
+                            PathBuf::from(&paths.base_dir)
+                        ]
+                    );
+                }
+            }
+        }
+    }
 }
