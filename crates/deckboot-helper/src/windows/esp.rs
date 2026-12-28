@@ -9,14 +9,16 @@ use std::path::Path;
 
 use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, GetLastError, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, FindFirstVolumeW,
-    FindNextVolumeW, FindVolumeClose, GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW,
-    OPEN_EXISTING,
+    BusTypeAta, BusTypeMmc, BusTypeNvme, BusTypeSata, CreateFileW, FILE_ATTRIBUTE_NORMAL,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose,
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
     DISK_GEOMETRY_EX, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_PARTITION_INFO_EX,
-    PARTITION_INFORMATION_EX, PARTITION_STYLE_GPT,
+    IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY, PARTITION_INFORMATION_EX,
+    PARTITION_STYLE_GPT, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER,
+    STORAGE_PROPERTY_QUERY, StorageDeviceProperty,
 };
 use windows::Win32::System::SystemServices::FILE_READ_ONLY_VOLUME;
 use windows_core::{GUID, PCWSTR};
@@ -104,6 +106,10 @@ impl HostProbe for WindowsEspProbe {
 }
 
 fn enumerate_windows_volumes() -> Result<Vec<RawWindowsVolumeInfo>, HelperError> {
+    let (disk, sector_bytes) =
+        internal_system_disk().ok_or_else(|| HelperError::HostEspInvalid {
+            detail: "could not verify a non-removable internal Windows system disk".to_string(),
+        })?;
     let mut name_buf = [0u16; 1024];
     // SAFETY: `name_buf` is a writable UTF-16 buffer for `FindFirstVolumeW`.
     let handle =
@@ -115,7 +121,7 @@ fn enumerate_windows_volumes() -> Result<Vec<RawWindowsVolumeInfo>, HelperError>
     let mut volumes = Vec::new();
     loop {
         let vol_path = decode_utf16_until_nul(&name_buf);
-        if let Some(info) = inspect_windows_volume(&vol_path) {
+        if let Some(info) = inspect_windows_volume(&vol_path, disk, sector_bytes) {
             volumes.push(info);
         }
 
@@ -135,10 +141,8 @@ fn enumerate_windows_volumes() -> Result<Vec<RawWindowsVolumeInfo>, HelperError>
     Ok(volumes)
 }
 
-fn inspect_windows_volume(vol_path: &str) -> Option<RawWindowsVolumeInfo> {
-    let device_open_path = volume_device_open_path(vol_path).ok()?;
-    let open_wide = to_wide_nul(&device_open_path).ok()?;
-
+fn open_metadata_device(path: &str) -> Option<OwnedHandle> {
+    let open_wide = to_wide_nul(path).ok()?;
     // SAFETY: Opening volume device with desired access `0` permits metadata IOCTLs cleanly.
     let raw_handle = unsafe {
         CreateFileW(
@@ -152,7 +156,91 @@ fn inspect_windows_volume(vol_path: &str) -> Option<RawWindowsVolumeInfo> {
         )
     }
     .ok()?;
-    let dev_handle = OwnedHandle::new(raw_handle);
+    Some(OwnedHandle::new(raw_handle))
+}
+
+fn disk_number(handle: HANDLE) -> Option<u32> {
+    let mut id = STORAGE_DEVICE_NUMBER::default();
+    let mut returned = 0u32;
+    // SAFETY: The owned device remains open and the buffer covers the full structure.
+    unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_GET_DEVICE_NUMBER,
+            None,
+            0,
+            Some((&raw mut id).cast()),
+            size_of::<STORAGE_DEVICE_NUMBER>() as u32,
+            Some(&mut returned),
+            None,
+        )
+    }
+    .ok()?;
+    (returned as usize == size_of::<STORAGE_DEVICE_NUMBER>() && id.DeviceNumber != u32::MAX)
+        .then_some(id.DeviceNumber)
+}
+
+fn internal_system_disk() -> Option<(u32, u32)> {
+    use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+    let mut dir = [0u16; 512];
+    // SAFETY: Windows writes to the bounded local buffer.
+    let count = unsafe { GetSystemWindowsDirectoryW(Some(&mut dir)) } as usize;
+    if !(3..dir.len()).contains(&count) || dir[1..3] != [b':' as u16, b'\\' as u16] {
+        return None;
+    }
+    let drive = char::from_u32(u32::from(dir[0])).filter(char::is_ascii_alphabetic)?;
+    let system = open_metadata_device(&format!(r"\\.\{drive}:"))?;
+    let number = disk_number(system.raw())?;
+    let disk = open_metadata_device(&format!(r"\\.\PhysicalDrive{number}"))?;
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceProperty,
+        QueryType: PropertyStandardQuery,
+        ..Default::default()
+    };
+    let mut returned = 0u32;
+    let mut buffer = [0u8; 4096];
+    // SAFETY: query and variable-length output remain allocated throughout the IOCTL.
+    unsafe {
+        DeviceIoControl(
+            disk.raw(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some((&raw const query).cast()),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            Some(buffer.as_mut_ptr().cast()),
+            buffer.len() as u32,
+            Some(&mut returned),
+            None,
+        )
+    }
+    .ok()?;
+    if (returned as usize) < size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+        return None;
+    }
+    // SAFETY: The returned buffer covers the fixed descriptor and may be unaligned.
+    let descriptor = unsafe {
+        buffer
+            .as_ptr()
+            .cast::<STORAGE_DEVICE_DESCRIPTOR>()
+            .read_unaligned()
+    };
+    if descriptor.RemovableMedia != 0
+        || ![BusTypeNvme, BusTypeMmc, BusTypeSata, BusTypeAta].contains(&descriptor.BusType)
+    {
+        return None;
+    }
+    Some((number, query_bytes_per_sector(disk.raw())?))
+}
+
+fn inspect_windows_volume(
+    vol_path: &str,
+    system_disk: u32,
+    bytes_per_sector: u32,
+) -> Option<RawWindowsVolumeInfo> {
+    let device_open_path = volume_device_open_path(vol_path).ok()?;
+    let dev_handle = open_metadata_device(&device_open_path)?;
+    if disk_number(dev_handle.raw())? != system_disk {
+        return None;
+    }
 
     let mut part_info = PARTITION_INFORMATION_EX::default();
     let mut bytes_returned = 0u32;
@@ -170,7 +258,7 @@ fn inspect_windows_volume(vol_path: &str) -> Option<RawWindowsVolumeInfo> {
         )
     }
     .is_ok();
-    if !ioctl_ok {
+    if !ioctl_ok || (bytes_returned as usize) < size_of::<PARTITION_INFORMATION_EX>() {
         return None;
     }
 
@@ -204,16 +292,9 @@ fn inspect_windows_volume(vol_path: &str) -> Option<RawWindowsVolumeInfo> {
         Some(gpt_name)
     };
 
-    // Query sector size if available (only strictly needed for ESP candidates).
-    let bytes_per_sector = if gpt.PartitionType == PARTITION_SYSTEM_GUID {
-        query_bytes_per_sector(dev_handle.raw()).unwrap_or(DEFAULT_SECTOR_BYTES)
-    } else {
-        DEFAULT_SECTOR_BYTES
-    };
-
     let vol_wide = to_wide_nul(vol_path).ok()?;
     let (free_bytes, total_bytes) = query_volume_space(&vol_wide).unwrap_or((0, 0));
-    let read_only = query_volume_read_only(&vol_wide).unwrap_or(false);
+    let read_only = query_volume_read_only(&vol_wide).unwrap_or(true);
     // SAFETY: `vol_wide` is a valid NUL-terminated Volume GUID path ending with `\`.
     let drive_type = Some(unsafe { GetDriveTypeW(PCWSTR(vol_wide.as_ptr())) });
 

@@ -322,7 +322,7 @@ pub fn bytes_to_lba(bytes: u64, bytes_per_sector: u32) -> Result<u64, HelperErro
 /// - Standard GPT EFI System Partition type GUID (`PARTITION_SYSTEM_GUID = c12a7328-...`)
 /// - Non-zero GPT `PartitionId` and `partition_number >= 1`
 /// - Rejects SteamOS A/B Slot EFI partitions (`efi-A` / `efi-B`) even when dual-booting Windows
-/// - Rejects non-fixed drives (`DRIVE_REMOVABLE`, etc.) when `drive_type` is reported
+/// - Requires a confirmed fixed drive and measured sector size
 pub fn convert_windows_volume(vol: &RawWindowsVolumeInfo) -> Result<HostEspCandidate, String> {
     convert_volume(vol, false)
 }
@@ -334,13 +334,18 @@ fn convert_volume(
     if !vol.is_gpt {
         return Err("volume is not on a GPT partition".to_string());
     }
-    if let Some(drive_type) = vol.drive_type
-        && drive_type != WIN32_DRIVE_FIXED
-        && drive_type != WIN32_DRIVE_UNKNOWN
-    {
+    if vol.drive_type != Some(WIN32_DRIVE_FIXED) {
         return Err(format!(
-            "volume drive type {drive_type} is not DRIVE_FIXED ({WIN32_DRIVE_FIXED})"
+            "volume drive type {:?} is not DRIVE_FIXED ({WIN32_DRIVE_FIXED})",
+            vol.drive_type
         ));
+    }
+    if vol.bytes_per_sector < 512
+        || !vol.bytes_per_sector.is_power_of_two()
+        || vol.starting_offset_bytes == 0
+        || vol.partition_length_bytes == 0
+    {
+        return Err("missing or invalid GPT sector geometry".to_string());
     }
 
     let mount_path =

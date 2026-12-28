@@ -222,6 +222,25 @@ fn windows_esp_volume_selection_accepts_gpt_esp_and_strictly_rejects_steamos_ab_
         drive_type: Some(WIN32_DRIVE_FIXED),
     };
 
+    for drive_type in [None, Some(0)] {
+        assert!(
+            convert_windows_volume(&RawWindowsVolumeInfo {
+                drive_type,
+                ..valid_esp.clone()
+            })
+            .is_err()
+        );
+    }
+    for bytes_per_sector in [0, 1, 256] {
+        assert!(
+            convert_windows_volume(&RawWindowsVolumeInfo {
+                bytes_per_sector,
+                ..valid_esp.clone()
+            })
+            .is_err()
+        );
+    }
+
     // SteamOS efi-A: Basic Data GUID on real Steam Deck
     let steamos_efi_a_basic = RawWindowsVolumeInfo {
         volume_guid_path: r"\\?\Volume{05020993-4754-4ec2-bc88-8d8a4379849e}\".to_string(),

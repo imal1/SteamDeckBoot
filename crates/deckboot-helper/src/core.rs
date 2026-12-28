@@ -802,6 +802,18 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Validates a single [`HostEspCandidate`] against ADR-0001 / ADR-0002 Host ESP safety boundaries.
 pub fn validate_host_esp_candidate(candidate: &HostEspCandidate) -> Result<(), String> {
+    validate_host_identity(candidate)?;
+    if !candidate.writable {
+        return Err(format!(
+            "mount path '{}' is not writable",
+            candidate.mount_path
+        ));
+    }
+
+    Ok(())
+}
+
+fn validate_host_identity(candidate: &HostEspCandidate) -> Result<(), String> {
     let normalized_mount = normalize_mount_path(&candidate.mount_path);
     if normalized_mount.is_empty() {
         return Err("empty mount path".to_string());
@@ -854,10 +866,41 @@ pub fn validate_host_esp_candidate(candidate: &HostEspCandidate) -> Result<(), S
         return Err("partition_number must be >= 1".to_string());
     }
 
-    if !candidate.writable {
+    if candidate.partition_start_lba == 0
+        || candidate.partition_size_lba == 0
+        || candidate
+            .partition_start_lba
+            .checked_add(candidate.partition_size_lba)
+            .is_none()
+    {
+        return Err("invalid GPT partition geometry".to_string());
+    }
+
+    let dev = candidate
+        .device_path
+        .as_deref()
+        .ok_or("missing host device")?;
+    // Live probes additionally verify the actual bus, OS disk and mount identity.
+    // A sandbox may remap a verified Volume GUID to a temporary directory.
+    let windows = crate::windows_logic::volume_device_open_path(dev).is_ok_and(|path| path == dev);
+    let steamos = normalized_mount.ends_with("/esp")
+        && dev
+            .strip_prefix("/dev/")
+            .and_then(|name| name.rsplit_once('p'))
+            .is_some_and(|(disk, number)| {
+                let digits = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+                number.parse::<u32>() == Ok(candidate.partition_number)
+                    && (disk.strip_prefix("mmcblk").is_some_and(digits)
+                        || disk
+                            .strip_prefix("nvme")
+                            .and_then(|v| v.split_once('n'))
+                            .is_some_and(|(controller, namespace)| {
+                                digits(controller) && digits(namespace)
+                            }))
+            });
+    if !windows && !steamos {
         return Err(format!(
-            "mount path '{}' is not writable",
-            candidate.mount_path
+            "unverified internal ESP device '{dev}' or mount '{normalized_mount}'"
         ));
     }
 
@@ -869,7 +912,7 @@ pub(crate) fn select_host_esp(candidates: &[HostEspCandidate]) -> Result<HostEsp
     let mut rejections = Vec::new();
 
     for cand in candidates {
-        match validate_host_esp_candidate(cand) {
+        match validate_host_identity(cand) {
             Ok(()) => valid.push(cand),
             Err(reason) => rejections.push(format!("'{}': {reason}", cand.mount_path)),
         }
@@ -885,28 +928,13 @@ pub(crate) fn select_host_esp(candidates: &[HostEspCandidate]) -> Result<HostEsp
         ));
     }
 
-    // Prefer canonical SteamOS `/esp` mount or GPT label `"esp"` if multiple valid ESPs exist.
-    if let Some(preferred) = valid.iter().find(|c| {
-        let m = normalize_mount_path(&c.mount_path);
-        m == "/esp" || m.ends_with("/esp")
-    }) {
-        return Ok((*preferred).clone());
-    }
-
-    if let Some(labeled) = valid.iter().find(|c| {
-        c.part_label
-            .as_deref()
-            .is_some_and(|l| l.eq_ignore_ascii_case("esp"))
-    }) {
-        return Ok((*labeled).clone());
-    }
-
     if valid.len() == 1 {
+        validate_host_esp_candidate(valid[0])?;
         return Ok(valid[0].clone());
     }
 
     Err(format!(
-        "ambiguous Host ESP candidates ({}); none matched canonical /esp or label 'esp'",
+        "ambiguous Host ESP candidates ({})",
         valid
             .iter()
             .map(|c| c.mount_path.as_str())
