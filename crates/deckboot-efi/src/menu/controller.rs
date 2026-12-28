@@ -331,6 +331,16 @@ impl MenuController {
     /// immediately without executing an unwanted boot or firmware reboot (`#8`).
     pub fn handle_input(&mut self, event: MenuInputEvent) -> MenuAction {
         let had_countdown = self.countdown_secs.take().is_some();
+        if self.retry_missing
+            && !self.targets.is_empty()
+            && matches!(
+                event,
+                MenuInputEvent::ToggleBootNext | MenuInputEvent::Confirm
+            )
+        {
+            self.set_warning_banner("Selected target unavailable - select another system");
+            return MenuAction::Redraw;
+        }
         if matches!(event, MenuInputEvent::MoveUp | MenuInputEvent::MoveDown)
             || matches!(event,MenuInputEvent::SelectIndex(i)|MenuInputEvent::ActivateIndex(i) if i<self.targets.len())
         {

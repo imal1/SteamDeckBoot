@@ -540,6 +540,12 @@ fn recheck_retry_unplugged_during_deep_scan() {
             target.id
         );
     }
+    assert!(
+        ctrl.banner()
+            .unwrap()
+            .text
+            .contains("select another system")
+    );
     ctrl.handle_input(MenuInputEvent::MoveUp);
     assert!(matches!(
         ctrl.handle_input(MenuInputEvent::Confirm),
