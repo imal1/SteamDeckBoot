@@ -1,0 +1,15 @@
+[Unit]
+Description=DeckBoot Privileged Helper Varlink Socket
+Documentation=https://github.com/imal1/SteamDeckBoot
+
+[Socket]
+ListenStream=/run/deckboot/helper.sock
+RuntimeDirectory=deckboot
+RuntimeDirectoryMode=0755
+SocketUser=root
+SocketGroup=root
+SocketMode=0666
+Accept=no
+
+[Install]
+WantedBy=sockets.target
