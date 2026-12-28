@@ -22,12 +22,21 @@ required-features = ["render-bench"]
 test = false
 bench = false
 
+[[bin]]
+name = "smoke-chainload-target"
+path = "src/bin/smoke_chainload_target.rs"
+required-features = ["smoke-chainload-target"]
+test = false
+bench = false
+
 [features]
 default = ["gui-tiny-skia"]
 gui-tiny-skia = ["boot-render/backend-tiny-skia"]
 smoke-shutdown = []
 smoke-discovery = ["smoke-shutdown"]
 smoke-menu = ["smoke-shutdown"]
+smoke-chainload = ["smoke-shutdown"]
+smoke-chainload-target = []
 render-bench = []
 bench-tiny-skia = ["render-bench", "boot-render/backend-tiny-skia"]
 bench-vello-cpu = ["render-bench", "boot-render/backend-vello-cpu"]

@@ -70,6 +70,8 @@ cargo clippy --target x86_64-unknown-uefi "${UEFI_CRATES[@]}" -- -D warnings
 cargo clippy --target x86_64-unknown-uefi -p deckboot-efi --features smoke-shutdown -- -D warnings
 cargo clippy --target x86_64-unknown-uefi -p deckboot-efi --features smoke-discovery -- -D warnings
 cargo clippy --target x86_64-unknown-uefi -p deckboot-efi --features smoke-menu -- -D warnings
+cargo clippy --target x86_64-unknown-uefi -p deckboot-efi --features smoke-chainload -- -D warnings
+cargo clippy --target x86_64-unknown-uefi -p deckboot-efi --features smoke-chainload-target -- -D warnings
 cargo clippy --target x86_64-unknown-uefi -p deckboot-efi --features "bench-tiny-skia smoke-shutdown" -- -D warnings
 cargo clippy --target x86_64-unknown-uefi -p uefi-probe --features smoke-shutdown -- -D warnings
 cargo build --target x86_64-unknown-uefi "${UEFI_CRATES[@]}"
@@ -80,6 +82,7 @@ else
   echo "==> [4/4] Running QEMU/OVMF cold-boot smoke tests"
   "${SCRIPT_DIR}/smoke-qemu.sh" --package deckboot-efi
   "${SCRIPT_DIR}/smoke-discovery.sh"
+  "${SCRIPT_DIR}/smoke-chainload.sh"
   "${SCRIPT_DIR}/smoke-menu.sh"
   "${SCRIPT_DIR}/smoke-qemu.sh" --package uefi-probe
   "${SCRIPT_DIR}/smoke-uefi-probe.sh"
