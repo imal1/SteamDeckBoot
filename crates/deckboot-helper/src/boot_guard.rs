@@ -167,6 +167,7 @@ pub(crate) fn run_silent_boot_guard<P: HelperPlatform>(
         DiagnosticCode::SecureBootUnknown,
         DiagnosticCode::HostEspUnavailable,
         DiagnosticCode::EspLowSpace,
+        DiagnosticCode::AbSlotUnreadable,
     ] {
         if initial_diag.has_code(code) {
             hard_blockers.push(format!("{code:?}: refusing silent modifications"));

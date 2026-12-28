@@ -166,6 +166,7 @@ struct TestEsp {
     /// Map of `(mount_path, lowercase_rel_path)` -> bytes.
     files: Mutex<BTreeMap<(String, String), Vec<u8>>>,
     fail_next_write_for: Mutex<Option<String>>,
+    unreadable_slot: std::sync::atomic::AtomicBool,
     interrupt_before_config: std::sync::atomic::AtomicBool,
 }
 
@@ -253,6 +254,15 @@ impl EspBackend for TestEsp {
         esp: &HostEspCandidate,
         rel_path: &str,
     ) -> Result<bool, HelperError> {
+        if esp.mount_path == "/efi"
+            && self
+                .unreadable_slot
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(HelperError::StorageIo {
+                detail: "slot read error".into(),
+            });
+        }
         let key = (esp.mount_path.clone(), rel_path.to_ascii_lowercase());
         Ok(self.files.lock().unwrap().contains_key(&key))
     }
@@ -2106,4 +2116,50 @@ fn snapshot_and_audit_storage_refuse_symlinked_directories_and_managed_files() {
     fs::rename(&log, &moved).unwrap();
     symlink(&moved, log).unwrap();
     assert!(core.read_audit_log(None).is_err());
+}
+
+#[test]
+fn diagnostics_distinguish_broken_native_loader_and_unknown_slot_without_modifying_files() {
+    for cause in ["missing", "invalid", "unknown slot"] {
+        let tmp = TempDir::new().unwrap();
+        let (core, _) = setup_healthy_installed_platform(tmp.path());
+        let p = core.platform();
+        match cause {
+            "missing" => {
+                p.esp
+                    .files
+                    .lock()
+                    .unwrap()
+                    .remove(&("/esp".into(), "efi/steamos/steamcl.efi".into()));
+            }
+            "invalid" => p
+                .esp
+                .put_file("/esp", "EFI/steamos/steamcl.efi", b"truncated".to_vec()),
+            _ => {
+                p.probe.candidates.lock().unwrap().push(HostEspCandidate {
+                    mount_path: "/efi".into(),
+                    part_label: Some("efi-A".into()),
+                    part_uuid: Some("aaaaaaaa-cccc-4433-aaaa-eeeeeeeeeeee".into()),
+                    ..valid_host_esp()
+                });
+                p.esp
+                    .unreadable_slot
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let before = p.esp.files.lock().unwrap().clone();
+        let report = core.run_diagnostics().unwrap();
+        assert!(!report.healthy, "reported {cause} as healthy");
+        assert!(!report.has_code(DiagnosticCode::SteamosEntryMissing));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| !f.repair_available && f.risk == DiagnosticRisk::RequiresConfirmation)
+        );
+        if cause == "unknown slot" {
+            assert!(core.run_boot_guard(false).unwrap().blocked);
+        }
+        assert_eq!(before, *p.esp.files.lock().unwrap());
+    }
 }
