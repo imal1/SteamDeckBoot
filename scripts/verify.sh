@@ -12,7 +12,8 @@ Usage: scripts/verify.sh [--skip-qemu]
 
 Runs the full DeckBoot dual-target verification baseline:
   1. Formatting check (cargo fmt --all -- --check)
-  2. Host build, clippy (-D warnings), and unit/integration tests
+  2. Host build, clippy (-D warnings), unit/integration tests, and sandboxed
+     deckboot-helper Varlink (varlinkctl) smoke test
      (including deckboot-efi/uefi-probe host lib/tests and boot-render --all-features tests)
   3. UEFI (x86_64-unknown-uefi) build & clippy (-D warnings) across
      supported production/probe feature combinations (excluding rejected vello_cpu)
@@ -64,6 +65,7 @@ cargo test
 cargo test -p deckboot-efi --lib --tests
 cargo test -p uefi-probe --lib --tests
 cargo test -p boot-render --all-features --tests
+"${SCRIPT_DIR}/smoke-helper-varlink.sh"
 
 echo "==> [3/4] Building and linting UEFI (x86_64-unknown-uefi) crates"
 cargo clippy --target x86_64-unknown-uefi "${UEFI_CRATES[@]}" -- -D warnings

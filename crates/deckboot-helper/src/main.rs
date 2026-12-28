@@ -1,3 +1,221 @@
-fn main() {
+use std::process::ExitCode;
+
+#[cfg(target_os = "linux")]
+fn run_cli() -> Result<(), String> {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use deckboot_helper::linux::{
+        DeckBootVarlinkService, SandboxConfig, SteamOsPlatform, adopt_systemd_socket,
+        bind_unix_listener, serve_varlink_until_signal,
+    };
+    use deckboot_helper::{
+        HelperCore, InstallRequest, PeerAuthPolicy, STEAMOS_HELPER_SOCKET, UninstallRequest,
+    };
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "--version" | "-V" | "version") {
+        println!("{}", deckboot_helper::banner());
+        return Ok(());
+    }
+    if matches!(args[0].as_str(), "--help" | "-h" | "help") {
+        print_usage();
+        return Ok(());
+    }
+
+    let subcommand = args[0].as_str();
+    let rest = &args[1..];
+
+    let mut socket_path: Option<PathBuf> = None;
+    let mut sandbox_root: Option<PathBuf> = None;
+    let mut idle_timeout_secs: Option<u64> = None;
+    let mut allowed_uids: Vec<u32> = Vec::new();
+    let mut efi_source: Option<String> = None;
+    let mut enable_boot_guard = false;
+    let mut keep_snapshots = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--socket" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "--socket requires a path".to_string())?;
+                socket_path = Some(PathBuf::from(val));
+            }
+            "--sandbox-root" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "--sandbox-root requires a directory".to_string())?;
+                sandbox_root = Some(PathBuf::from(val));
+            }
+            "--idle-timeout-secs" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "--idle-timeout-secs requires a number".to_string())?;
+                let secs = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --idle-timeout-secs value: {val}"))?;
+                idle_timeout_secs = if secs == 0 { None } else { Some(secs) };
+            }
+            "--allow-uid" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "--allow-uid requires a numeric uid".to_string())?;
+                let uid = val
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --allow-uid value: {val}"))?;
+                allowed_uids.push(uid);
+            }
+            "--efi" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "--efi requires a file path".to_string())?;
+                efi_source = Some(val.clone());
+            }
+            "--enable-boot-guard" => enable_boot_guard = true,
+            "--keep-snapshots" => keep_snapshots = true,
+            other => return Err(format!("unknown argument: {other}")),
+        }
+        i += 1;
+    }
+
+    let platform = match &sandbox_root {
+        Some(root) => {
+            let sandbox = SandboxConfig::from_root(root);
+            sandbox.ensure_base_dirs().map_err(|e| e.to_string())?;
+            SteamOsPlatform::sandbox(sandbox)
+        }
+        None => SteamOsPlatform::live(),
+    };
+    let core = HelperCore::new(platform);
+
+    match subcommand {
+        "serve" => {
+            let auth = if !allowed_uids.is_empty() {
+                PeerAuthPolicy::new(allowed_uids, [])
+            } else if sandbox_root.is_some() {
+                // SAFETY: `geteuid` has no preconditions.
+                let uid = unsafe { libc::geteuid() };
+                PeerAuthPolicy::new([uid], [])
+            } else {
+                PeerAuthPolicy::steamos_default()
+            };
+
+            let service = DeckBootVarlinkService::new(Arc::new(core), auth);
+            let idle = idle_timeout_secs.map(Duration::from_secs);
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+
+            rt.block_on(async move {
+                let listener = if let Some(ref sock) = socket_path {
+                    bind_unix_listener(sock).map_err(|e| e.to_string())?
+                } else if let Some(adopted) = adopt_systemd_socket().map_err(|e| e.to_string())? {
+                    adopted
+                } else {
+                    bind_unix_listener(&PathBuf::from(STEAMOS_HELPER_SOCKET))
+                        .map_err(|e| e.to_string())?
+                };
+                serve_varlink_until_signal(listener, service, idle)
+                    .await
+                    .map_err(|e| e.to_string())
+            })?;
+            Ok(())
+        }
+        "preflight" => {
+            let report = core.preflight().map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+            if !report.ok {
+                return Err("preflight check failed".to_string());
+            }
+            Ok(())
+        }
+        "status" => {
+            let status = core.status().map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "install" => {
+            let efi_source_path =
+                efi_source.ok_or_else(|| "install requires --efi <path>".to_string())?;
+            let report = core
+                .install(InstallRequest {
+                    efi_source_path,
+                    enable_boot_guard,
+                    initial_config_toml: None,
+                })
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "uninstall" => {
+            let report = core
+                .uninstall(UninstallRequest { keep_snapshots })
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "boot-guard" => {
+            // Read-only status probe hook; full silent self-heal engine is delivered in #11.
+            let status = core.status().map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown subcommand: {other}")),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn print_usage() {
+    println!(
+        "{}\n\n\
+Usage:\n  \
+deckboot-helper serve [--socket <path>] [--sandbox-root <dir>] [--idle-timeout-secs <n>] [--allow-uid <uid>]\n  \
+deckboot-helper preflight [--sandbox-root <dir>]\n  \
+deckboot-helper status [--sandbox-root <dir>]\n  \
+deckboot-helper install --efi <path> [--enable-boot-guard] [--sandbox-root <dir>]\n  \
+deckboot-helper uninstall [--keep-snapshots] [--sandbox-root <dir>]\n  \
+deckboot-helper boot-guard [--sandbox-root <dir>]",
+        deckboot_helper::banner()
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_cli() -> Result<(), String> {
     println!("{}", deckboot_helper::banner());
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run_cli() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("deckboot-helper: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
