@@ -540,6 +540,13 @@ fn varlink_server_diagnostics_boot_guard_repair_snapshots_and_audit_via_varlinkc
         EFI_VARIABLE_VOLATILE_BS_RT,
         &boot_config::boot_option::encode_utf16le_nul(target),
     );
+    write_efivar(
+        &sandbox.efivars_dir(),
+        boot_config::handoff::DECKBOOT_HANDOFF_VENDOR_GUID_STR,
+        boot_config::handoff::DECKBOOT_VAR_SOURCE,
+        EFI_VARIABLE_VOLATILE_BS_RT,
+        &boot_config::boot_option::encode_utf16le_nul("chainload"),
+    );
     let bg = run_varlinkctl(&["call", &sock_addr, "io.deckboot.Helper.RunBootGuard", "{}"]);
     assert!(
         bg.status.success(),

@@ -909,6 +909,20 @@ fn boot_guard_confirms_state_bin_and_heals_all_three_low_risk_items_safely() {
         armed.encode().to_vec(),
     );
 
+    for var in build_handoff_variables(&BootHandoffPayload {
+        version: "0.1.0".into(),
+        source: HandoffSource::Chainload,
+        loader_device_part_uuid: Some(HOST_ESP_UUID.into()),
+        target_id: format!(r"{HOST_ESP_UUID}:\EFI\STEAMOS\STEAMCL.EFI"),
+        target_part_uuid: Some(HOST_ESP_UUID.into()),
+        time_init_usec: 1,
+        time_exec_usec: 2,
+        loader_features: 0,
+    }) {
+        core.platform()
+            .firmware()
+            .set(var.vendor.guid_str(), var.name, var.attributes, var.data);
+    }
     let run1 = core.run_boot_guard(false).unwrap();
     assert!(run1.executed);
     assert!(run1.state_bin_confirmed);
@@ -1835,6 +1849,10 @@ fn guard_never_confirms_another_os_or_an_unregistered_or_conflicting_handoff() {
     pending(&windows);
     assert!(!core.run_boot_guard(true).unwrap().state_bin_confirmed);
     pending(&steam);
+    assert!(
+        !core.run_boot_guard(false).unwrap().state_bin_confirmed,
+        "native bypass is not a confirmed chainload"
+    );
     p.esp().put_file(
         "/esp",
         "EFI/deckboot/deckboot.toml",
@@ -1853,6 +1871,13 @@ fn guard_never_confirms_another_os_or_an_unregistered_or_conflicting_handoff() {
     publish_target(&windows);
     assert!(!core.run_boot_guard(false).unwrap().state_bin_confirmed);
     publish_target(&steam);
+    assert!(!core.run_boot_guard(false).unwrap().state_bin_confirmed);
+    p.firmware().set(
+        boot_config::handoff::DECKBOOT_HANDOFF_VENDOR_GUID_STR,
+        boot_config::handoff::DECKBOOT_VAR_SOURCE,
+        EFI_VARIABLE_VOLATILE_BS_RT,
+        boot_config::boot_option::encode_utf16le_nul("chainload"),
+    );
     assert!(core.run_boot_guard(false).unwrap().state_bin_confirmed);
 }
 

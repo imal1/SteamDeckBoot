@@ -604,8 +604,25 @@ fn confirm_pending_state_bin<P: HelperPlatform>(
     {
         return Ok(None);
     }
+    // A native bypass after a failed chainload must not confirm the failed attempt.
+    if state.flags & boot_config::FLAG_BOOTNEXT_PATH == 0
+        && (handoff.source.as_deref() != Some("chainload")
+            || !handoff
+                .target_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(&target)))
+    {
+        return Ok(None);
+    }
     // BootNext resets volatile handoff variables. Check BootCurrent against the actual loader.
     if state.flags & boot_config::FLAG_BOOTNEXT_PATH != 0 {
+        if handoff
+            .source
+            .as_deref()
+            .is_some_and(|source| source != "bootnext")
+        {
+            return Ok(None);
+        }
         let current = fw
             .read_var(EFI_GLOBAL_VARIABLE_GUID_STR, "BootCurrent")
             .map_err(|e| e.to_string())?
@@ -615,7 +632,9 @@ fn confirm_pending_state_bin<P: HelperPlatform>(
             .iter()
             .any(|entry| {
                 current == Some(entry.boot_num)
-                    && entry.gpt_part_uuid == esp.part_uuid
+                    && entry.active
+                    && (entry.is_native_os || entry.is_ephemeral)
+                    && crate::core::on_partition(entry.gpt_part_uuid.as_deref(), esp)
                     && entry
                         .efi_file_path
                         .as_deref()
