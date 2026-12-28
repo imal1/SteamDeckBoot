@@ -1,6 +1,6 @@
 use boot_config::boot_option::{
     EFI_GLOBAL_VARIABLE_GUID_STR, EFI_VARIABLE_NV_BS_RT, EfiLoadOption, LOAD_OPTION_ACTIVE,
-    append_file_path_node_bytes, decode_boot_order, encode_boot_order,
+    append_file_path_node_bytes, decode_boot_next, decode_boot_order, encode_boot_order,
     extract_load_option_gpt_uuid_and_path, format_boot_var_name,
 };
 use boot_config::handoff::{
@@ -371,7 +371,12 @@ impl<P: HelperPlatform> HelperCore<P> {
             let mut new_order = Vec::with_capacity(current_order.len() + 1);
             new_order.push(deckboot_boot_num);
             for num in current_order {
-                if num != deckboot_boot_num && !new_order.contains(&num) {
+                if num != deckboot_boot_num
+                    && !new_order.contains(&num)
+                    && !existing_entries
+                        .iter()
+                        .any(|entry| entry.boot_num == num && entry.is_ephemeral)
+                {
                     new_order.push(num);
                 }
             }
@@ -759,7 +764,15 @@ pub(crate) fn choose_deckboot_boot_slot(
     fw: &impl FirmwareBackend,
     existing_nums: &[u16],
 ) -> Result<u16, HelperError> {
-    let is_occupied = |n: u16| existing_nums.contains(&n);
+    let order = read_boot_order(fw)?;
+    let next = fw
+        .read_var(EFI_GLOBAL_VARIABLE_GUID_STR, "BootNext")?
+        .map(|rec| decode_boot_next(&rec.data))
+        .transpose()
+        .map_err(|_| HelperError::FirmwareIo {
+            detail: "invalid BootNext slot".into(),
+        })?;
+    let is_occupied = |n: u16| existing_nums.contains(&n) || order.contains(&n) || next == Some(n);
     // Prefer standard OS range first; skip Insyde firmware range 0x2000..=0x2FFF and keep
     // 0x0080..=0x00FF as last resort since DeckBoot reserves that range for Ephemeral Boot Slot.
     let ranges = [

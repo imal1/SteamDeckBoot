@@ -1020,3 +1020,88 @@ fn bootnext_does_not_reuse_an_inactive_or_truncated_load_option() {
         ));
     }
 }
+
+#[test]
+fn recheck_dangling_order_slot_must_not_become_persistent_default() {
+    use deckboot_efi::boot_exec::{BootExecContext, prepare_bootnext};
+    let target = sample_target(
+        [7; 16],
+        "usb",
+        "USB",
+        r"\EFI\Boot\Bootx64.efi",
+        deckboot_efi::discovery::MediaKind::External,
+    );
+    let mut fw = FakeBootExecBackend::default();
+    let g = EFI_GLOBAL_VARIABLE_GUID;
+    fw.seed_var(
+        g,
+        "Boot0080",
+        EFI_VARIABLE_NV_BS_RT,
+        EfiLoadOption::new_ephemeral(end_entire_dp())
+            .encode()
+            .unwrap(),
+    );
+    fw.seed_var(
+        g,
+        "Boot0001",
+        EFI_VARIABLE_NV_BS_RT,
+        EfiLoadOption::new_active("SteamOS", end_entire_dp(), vec![])
+            .encode()
+            .unwrap(),
+    );
+    fw.seed_var(
+        g,
+        "BootOrder",
+        EFI_VARIABLE_NV_BS_RT,
+        encode_boot_order(&[0x80, 1]),
+    );
+    fw.fail_write = Some("BootOrder");
+    let report = cleanup_ephemeral_boot_slots(&mut fw);
+    assert!(!report.warnings.is_empty());
+    let res = prepare_bootnext(&mut fw, &target, &BootExecContext::new("0.1.0", 1));
+    if let Ok(o) = res {
+        let order = decode_boot_order(&fw.get_var_raw(g, "BootOrder").unwrap().0).unwrap();
+        let next = decode_boot_next(&fw.get_var_raw(g, "BootNext").unwrap().0).unwrap();
+        assert!(
+            !order.contains(&next),
+            "BootOrder={order:X?}, BootNext={next:X}, outcome={:?}",
+            o.slot_kind
+        );
+    }
+}
+
+#[test]
+fn bootnext_reserves_missing_slots_and_preserves_failed_reference_cleanup() {
+    use deckboot_efi::boot_exec::{BootExecContext, prepare_bootnext};
+    let target = sample_target(
+        [7; 16],
+        "usb",
+        "USB",
+        r"\EFI\Boot\Bootx64.efi",
+        deckboot_efi::discovery::MediaKind::External,
+    );
+    let mut fw = FakeBootExecBackend::default();
+    let g = EFI_GLOBAL_VARIABLE_GUID;
+    fw.seed_var(
+        g,
+        "BootOrder",
+        EFI_VARIABLE_NV_BS_RT,
+        encode_boot_order(&[0x80, 1]),
+    );
+    fw.seed_var(
+        g,
+        "BootNext",
+        EFI_VARIABLE_NV_BS_RT,
+        0x81u16.to_le_bytes().to_vec(),
+    );
+    let context = BootExecContext::new("0.1.0", 1);
+    prepare_bootnext(&mut fw, &target, &context).unwrap();
+    assert!(fw.get_var_raw(g, "Boot0080").is_none());
+    assert!(fw.get_var_raw(g, "Boot0081").is_none());
+    assert!(fw.get_var_raw(g, "Boot0082").is_some());
+    fw.fail_delete = Some("BootNext");
+    let report = cleanup_ephemeral_boot_slots(&mut fw);
+    assert!(!report.warnings.is_empty());
+    assert!(report.removed_slots.is_empty());
+    assert!(fw.get_var_raw(g, "Boot0082").is_some());
+}

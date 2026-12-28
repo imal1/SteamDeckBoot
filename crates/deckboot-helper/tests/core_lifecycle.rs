@@ -769,3 +769,26 @@ fn rejects_efi_images_without_a_backed_executable_entry() {
     assert!(deckboot_helper::validate_uefi_pe32_plus(&good[..good.len() - 1]).is_err());
     deckboot_helper::validate_uefi_pe32_plus(&good).unwrap();
 }
+
+#[test]
+fn install_skips_persistent_references_and_filters_ephemeral_entries() {
+    let p = setup_steam_deck_platform();
+    p.firmware
+        .set_boot_entry(0x80, &EfiLoadOption::new_ephemeral(vec![0x7F, 0xFF, 4, 0]));
+    p.firmware.set_boot_order(&[1, 0, 2, 0x80]);
+    p.firmware.set(
+        EFI_GLOBAL_VARIABLE_GUID_STR,
+        "BootNext",
+        EFI_VARIABLE_NV_BS_RT,
+        3u16.to_le_bytes().to_vec(),
+    );
+    let report = HelperCore::new(p)
+        .install(InstallRequest {
+            efi_source_path: "/tmp/deckboot.efi".into(),
+            enable_boot_guard: true,
+            initial_config_toml: None,
+        })
+        .unwrap();
+    assert_eq!(report.deckboot_boot_num, 4);
+    assert_eq!(report.boot_order, vec![4, 1, 0, 2]);
+}

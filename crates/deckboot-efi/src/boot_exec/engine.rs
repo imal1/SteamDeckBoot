@@ -89,60 +89,52 @@ pub fn cleanup_ephemeral_boot_slots<B: BootExecBackend>(backend: &mut B) -> Ephe
         return report;
     }
 
-    // Clear BootNext ONLY if it points to one of our ephemeral slots.
-    match backend.get_variable(EFI_GLOBAL_VARIABLE_GUID, VAR_BOOT_NEXT) {
-        Ok(Some((data, _))) => {
-            if let Ok(next_num) = decode_boot_next(&data)
-                && ephemeral_slots.contains(&next_num)
-            {
-                match backend.delete_variable(EFI_GLOBAL_VARIABLE_GUID, VAR_BOOT_NEXT) {
-                    Ok(()) => report.cleared_boot_next = true,
-                    Err(err) => report.warnings.push(format!(
-                        "failed to clear BootNext pointing to Boot{next_num:04X}: {}",
-                        err.message
-                    )),
-                }
-            }
+    let (mut order, next) = match boot_references(backend) {
+        Ok(refs) => refs,
+        Err(err) => {
+            report.warnings.push(err.message);
+            return report;
         }
-        Ok(None) => {}
-        Err(err) => report
-            .warnings
-            .push(format!("failed to read BootNext: {}", err.message)),
+    };
+    if next.is_some_and(|num| ephemeral_slots.contains(&num)) {
+        if let Err(err) = backend.delete_variable(EFI_GLOBAL_VARIABLE_GUID, VAR_BOOT_NEXT) {
+            report
+                .warnings
+                .push(format!("failed to clear BootNext: {}", err.message));
+            return report;
+        }
+        report.cleared_boot_next = true;
     }
 
-    // Defensively prune any ephemeral slot from BootOrder without disturbing any other entry.
-    match backend.get_variable(EFI_GLOBAL_VARIABLE_GUID, VAR_BOOT_ORDER) {
-        Ok(Some((data, _))) => {
-            if let Ok(order) = decode_boot_order(&data) {
-                let mut filtered = Vec::with_capacity(order.len());
-                for slot in order {
-                    if ephemeral_slots.contains(&slot) {
-                        report.pruned_from_boot_order.push(slot);
-                    } else {
-                        filtered.push(slot);
-                    }
-                }
-                if !report.pruned_from_boot_order.is_empty() {
-                    let encoded = encode_boot_order(&filtered);
-                    if let Err(err) = backend.set_variable(
-                        EFI_GLOBAL_VARIABLE_GUID,
-                        VAR_BOOT_ORDER,
-                        EFI_VARIABLE_NV_BS_RT,
-                        &encoded,
-                    ) {
-                        report.warnings.push(format!(
-                            "failed to prune ephemeral slot from BootOrder: {}",
-                            err.message
-                        ));
-                    }
-                }
-            }
+    let pruned: Vec<_> = order
+        .iter()
+        .copied()
+        .filter(|slot| ephemeral_slots.contains(slot))
+        .collect();
+    if !pruned.is_empty() {
+        order.retain(|slot| !ephemeral_slots.contains(slot));
+        if let Err(err) = backend.set_variable(
+            EFI_GLOBAL_VARIABLE_GUID,
+            VAR_BOOT_ORDER,
+            EFI_VARIABLE_NV_BS_RT,
+            &encode_boot_order(&order),
+        ) {
+            report.warnings.push(format!(
+                "failed to prune ephemeral slot from BootOrder: {}",
+                err.message
+            ));
+            return report;
         }
-        Ok(None) => {}
-        Err(err) => report
-            .warnings
-            .push(format!("failed to read BootOrder: {}", err.message)),
     }
+    // Never leave a dangling persistent reference that could promote a future temporary slot.
+    if !matches!(boot_references(backend), Ok((actual, pending)) if actual == order && pending.is_none_or(|num| !ephemeral_slots.contains(&num)))
+    {
+        report.warnings.push(String::from(
+            "could not verify BootOrder/BootNext after cleanup",
+        ));
+        return report;
+    }
+    report.pruned_from_boot_order = pruned;
 
     // Delete each identified ephemeral BootXXXX variable.
     for slot in ephemeral_slots {
@@ -419,6 +411,35 @@ pub enum BootExecutionError {
     BootNext(BootNextError),
 }
 
+fn boot_references<B: BootExecBackend>(
+    backend: &mut B,
+) -> Result<(Vec<u16>, Option<u16>), BootNextError> {
+    let mut read = |name| {
+        backend
+            .get_variable(EFI_GLOBAL_VARIABLE_GUID, name)
+            .map_err(|err| BootNextError {
+                message: format!("Cannot inspect {name}: {}", err.message),
+                backend_error: Some(err),
+            })
+    };
+    let order = read(VAR_BOOT_ORDER)?
+        .map(|(raw, _)| decode_boot_order(&raw))
+        .transpose()
+        .map_err(|_| BootNextError {
+            message: String::from("Invalid BootOrder"),
+            backend_error: None,
+        })?
+        .unwrap_or_default();
+    let next = read(VAR_BOOT_NEXT)?
+        .map(|(raw, _)| decode_boot_next(&raw))
+        .transpose()
+        .map_err(|_| BootNextError {
+            message: String::from("Invalid BootNext"),
+            backend_error: None,
+        })?;
+    Ok((order, next))
+}
+
 fn verify_boot_slot<B: BootExecBackend>(
     backend: &mut B,
     name: &str,
@@ -515,6 +536,31 @@ pub fn prepare_bootnext<B: BootExecBackend>(
             BootNextSlotKind::ExistingFirmwareEntry(native_slot),
         )
     } else {
+        let (order, next) = boot_references(backend)?;
+        if existing_ephemeral_slots
+            .iter()
+            .any(|num| order.contains(num))
+        {
+            return Err(BootNextError {
+                message: String::from("Temporary slot still referenced by BootOrder"),
+                backend_error: None,
+            });
+        }
+        occupied_slots.extend(order.into_iter().chain(next).map(|num| (num, false)));
+        if next.is_some_and(|num| existing_ephemeral_slots.contains(&num)) {
+            backend
+                .delete_variable(EFI_GLOBAL_VARIABLE_GUID, VAR_BOOT_NEXT)
+                .map_err(|err| BootNextError {
+                    message: format!("Cannot clear stale BootNext: {}", err.message),
+                    backend_error: Some(err),
+                })?;
+            if boot_references(backend)?.1.is_some() {
+                return Err(BootNextError {
+                    message: String::from("BootNext was not cleared"),
+                    backend_error: None,
+                });
+            }
+        }
         let chosen = choose_ephemeral_boot_slot(&occupied_slots).ok_or_else(|| BootNextError {
             message: String::from(
                 "No free UEFI BootXXXX slot available for DeckBoot Ephemeral Boot Slot",
