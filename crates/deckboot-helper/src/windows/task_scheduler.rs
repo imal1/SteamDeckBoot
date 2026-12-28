@@ -1,0 +1,629 @@
+//! Native Windows Task Scheduler 2.0 COM [`ServiceBackend`] managing `\DeckBoot\BootGuard`
+//! and `%ProgramData%\DeckBoot\` deployment (zero external task utilities or shells).
+
+use std::fs;
+use std::path::Path;
+
+use windows::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, RPC_E_CHANGED_MODE, VARIANT_BOOL,
+};
+use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
+use windows::Win32::System::TaskScheduler::{
+    IBootTrigger, IExecAction, ILogonTrigger, ITaskFolder, ITaskService, TASK_ACTION_EXEC,
+    TASK_CREATE_OR_UPDATE, TASK_INSTANCES_IGNORE_NEW, TASK_LOGON_SERVICE_ACCOUNT,
+    TASK_RUNLEVEL_HIGHEST, TASK_TRIGGER_BOOT, TASK_TRIGGER_LOGON, TaskScheduler,
+};
+use windows::Win32::System::Variant::VARIANT;
+use windows_core::{BSTR, Error as WinError, Interface, PCWSTR};
+
+use crate::model::{
+    BootGuardReport, DeployedServiceInfo, HelperError, RemovedServiceInfo,
+    WINDOWS_DEFAULT_PROGRAM_DATA, WINDOWS_TASK_FOLDER, WINDOWS_TASK_FULL_PATH, WINDOWS_TASK_NAME,
+};
+use crate::traits::ServiceBackend;
+use crate::windows_logic::{
+    BootGuardTaskSpec, BootGuardTaskTrigger, TaskLifecycleOp, TaskState, WindowsInstallPaths,
+    plan_task_install, plan_task_toggle, plan_task_uninstall, resolve_program_data_paths,
+    to_wide_nul, validate_boot_guard_task_spec,
+};
+
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init() -> Result<Self, HelperError> {
+        // SAFETY: Initializing COM multithreaded apartment for Task Scheduler 2.0 COM interfaces.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr.is_ok() {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            // Thread already initialized COM in another apartment (e.g., GUI thread); usable without uninit.
+            Ok(Self {
+                should_uninit: false,
+            })
+        } else {
+            Err(HelperError::ServiceIo {
+                detail: format!("CoInitializeEx(COINIT_MULTITHREADED) failed: {hr:?}"),
+            })
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: Paired with a successful `CoInitializeEx` on this thread.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Native Windows Task Scheduler 2.0 & `%ProgramData%\DeckBoot` [`ServiceBackend`].
+#[derive(Clone, Debug)]
+pub struct WindowsTaskSchedulerBackend {
+    program_data_root: String,
+}
+
+impl WindowsTaskSchedulerBackend {
+    /// Production backend rooted at `%ProgramData%\DeckBoot` (falling back to `C:\ProgramData`).
+    #[must_use]
+    pub fn live() -> Self {
+        let root = std::env::var("ProgramData")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| WINDOWS_DEFAULT_PROGRAM_DATA.to_string());
+        Self {
+            program_data_root: root,
+        }
+    }
+
+    #[must_use]
+    pub fn with_program_data_root(program_data_root: impl Into<String>) -> Self {
+        Self {
+            program_data_root: program_data_root.into(),
+        }
+    }
+
+    /// Returns the validated `%ProgramData%\DeckBoot` install, state, and snapshot paths.
+    pub fn install_paths(&self) -> Result<WindowsInstallPaths, HelperError> {
+        resolve_program_data_paths(&self.program_data_root)
+    }
+}
+
+impl ServiceBackend for WindowsTaskSchedulerBackend {
+    fn deploy_helper_and_units(
+        &self,
+        enable_boot_guard: bool,
+    ) -> Result<DeployedServiceInfo, HelperError> {
+        let paths = self.install_paths()?;
+        deploy_helper_binary_and_dirs(&paths)?;
+
+        let (ops, _) = plan_task_install(&paths.helper_exe, enable_boot_guard)?;
+        execute_task_ops(&ops)?;
+
+        Ok(DeployedServiceInfo {
+            helper_dir: paths.base_dir,
+            units: vec![WINDOWS_TASK_FULL_PATH.to_string()],
+            boot_guard_enabled: enable_boot_guard,
+        })
+    }
+
+    fn set_boot_guard_enabled(&self, enabled: bool) -> Result<BootGuardReport, HelperError> {
+        let paths = self.install_paths()?;
+        let current = query_boot_guard_task_state()?;
+        let (ops, _) = plan_task_toggle(current, &paths.helper_exe, enabled)?;
+        execute_task_ops(&ops)?;
+
+        Ok(BootGuardReport {
+            enabled,
+            unit_name: WINDOWS_TASK_FULL_PATH.to_string(),
+        })
+    }
+
+    fn is_boot_guard_enabled(&self) -> Result<bool, HelperError> {
+        Ok(matches!(
+            query_boot_guard_task_state()?,
+            TaskState::Registered { enabled: true }
+        ))
+    }
+
+    fn remove_service_and_helper(
+        &self,
+        keep_snapshots: bool,
+    ) -> Result<RemovedServiceInfo, HelperError> {
+        let paths = self.install_paths()?;
+        let current = query_boot_guard_task_state()?;
+        let had_task = matches!(current, TaskState::Registered { .. });
+        let (ops, _) = plan_task_uninstall(current);
+        execute_task_ops(&ops)?;
+
+        let (removed_helper_dir, snapshots_preserved) =
+            cleanup_helper_files(&paths, keep_snapshots)?;
+
+        Ok(RemovedServiceInfo {
+            removed_units: if had_task {
+                vec![WINDOWS_TASK_FULL_PATH.to_string()]
+            } else {
+                Vec::new()
+            },
+            removed_helper_dir,
+            snapshots_preserved,
+        })
+    }
+}
+
+fn deploy_helper_binary_and_dirs(paths: &WindowsInstallPaths) -> Result<(), HelperError> {
+    for dir in [&paths.base_dir, &paths.state_dir, &paths.snapshots_dir] {
+        fs::create_dir_all(dir).map_err(|e| HelperError::ServiceIo {
+            detail: format!("failed to create directory '{dir}': {e}"),
+        })?;
+    }
+
+    let target_exe = Path::new(&paths.helper_exe);
+    let current_exe = std::env::current_exe().map_err(|e| HelperError::ServiceIo {
+        detail: format!("failed to locate current helper executable: {e}"),
+    })?;
+    let same_path = fs::canonicalize(&current_exe)
+        .ok()
+        .zip(fs::canonicalize(target_exe).ok())
+        .is_some_and(|(a, b)| a == b);
+
+    if !same_path {
+        let tmp_exe = Path::new(&paths.base_dir)
+            .join(format!(".deckboot-helper.tmp.{}.exe", std::process::id()));
+        fs::copy(&current_exe, &tmp_exe).map_err(|e| HelperError::ServiceIo {
+            detail: format!(
+                "failed to stage helper binary {} -> {}: {e}",
+                current_exe.display(),
+                tmp_exe.display()
+            ),
+        })?;
+        fs::rename(&tmp_exe, target_exe).map_err(|e| {
+            let _ = fs::remove_file(&tmp_exe);
+            HelperError::ServiceIo {
+                detail: format!("failed to deploy {}: {e}", target_exe.display()),
+            }
+        })?;
+    }
+    Ok(())
+}
+
+fn cleanup_helper_files(
+    paths: &WindowsInstallPaths,
+    keep_snapshots: bool,
+) -> Result<(bool, bool), HelperError> {
+    let base_dir = Path::new(&paths.base_dir);
+    let helper_exe = Path::new(&paths.helper_exe);
+    let state_dir = Path::new(&paths.state_dir);
+    let snapshots_dir = Path::new(&paths.snapshots_dir);
+
+    if keep_snapshots && snapshots_dir.exists() {
+        remove_or_schedule_exe_delete(helper_exe)?;
+        if state_dir.exists() {
+            fs::remove_dir_all(state_dir).map_err(|e| HelperError::ServiceIo {
+                detail: format!("failed to remove '{}': {e}", state_dir.display()),
+            })?;
+        }
+        return Ok((false, true));
+    }
+
+    if !base_dir.exists() {
+        return Ok((false, false));
+    }
+
+    if state_dir.exists() {
+        let _ = fs::remove_dir_all(state_dir);
+    }
+    if snapshots_dir.exists() {
+        let _ = fs::remove_dir_all(snapshots_dir);
+    }
+    remove_or_schedule_exe_delete(helper_exe)?;
+
+    match fs::remove_dir_all(base_dir) {
+        Ok(()) => Ok((true, false)),
+        Err(_) => {
+            // If `deckboot-helper.exe` was self-uninstalling and scheduled via MOVEFILE_DELAY_UNTIL_REBOOT,
+            // also schedule the empty base directory for reboot cleanup.
+            let _ = schedule_delete_on_reboot(base_dir);
+            Ok((true, false))
+        }
+    }
+}
+
+fn remove_or_schedule_exe_delete(exe_path: &Path) -> Result<(), HelperError> {
+    if !exe_path.exists() {
+        return Ok(());
+    }
+    match fs::remove_file(exe_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => schedule_delete_on_reboot(exe_path),
+    }
+}
+
+fn schedule_delete_on_reboot(path: &Path) -> Result<(), HelperError> {
+    let wide = to_wide_nul(&path.to_string_lossy())?;
+    // SAFETY: `MoveFileExW(path, None, MOVEFILE_DELAY_UNTIL_REBOOT)` is the standard Win32 API
+    // for deleting a locked self-uninstalling executable on next reboot.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            MOVEFILE_DELAY_UNTIL_REBOOT,
+        )
+    }
+    .map_err(|e| HelperError::ServiceIo {
+        detail: format!(
+            "failed to remove or schedule reboot cleanup for '{}': {e}",
+            path.display()
+        ),
+    })
+}
+
+fn connect_task_service() -> Result<(ComGuard, ITaskService), HelperError> {
+    let guard = ComGuard::init()?;
+    // SAFETY: COM is initialized on this thread; `TaskScheduler` is a standard Windows COM CLSID.
+    let service: ITaskService = unsafe {
+        CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+    }
+    .map_err(|e| HelperError::ServiceIo {
+        detail: format!("CoCreateInstance(TaskScheduler) failed: {e}"),
+    })?;
+
+    let empty = VARIANT::default();
+    // SAFETY: Connecting to local Task Scheduler service with empty server/user/domain/password variants.
+    unsafe { service.Connect(&empty, &empty, &empty, &empty) }.map_err(|e| {
+        HelperError::ServiceIo {
+            detail: format!("ITaskService::Connect failed: {e}"),
+        }
+    })?;
+
+    Ok((guard, service))
+}
+
+fn is_win_not_found(err: &WinError) -> bool {
+    let hr = err.code();
+    hr == ERROR_FILE_NOT_FOUND.to_hresult() || hr == ERROR_PATH_NOT_FOUND.to_hresult()
+}
+
+fn query_boot_guard_task_state() -> Result<TaskState, HelperError> {
+    let (_com, service) = connect_task_service()?;
+    let folder = match unsafe { service.GetFolder(&BSTR::from(WINDOWS_TASK_FOLDER)) } {
+        Ok(f) => f,
+        Err(e) if is_win_not_found(&e) => return Ok(TaskState::Absent),
+        Err(e) => {
+            return Err(HelperError::ServiceIo {
+                detail: format!("ITaskService::GetFolder({WINDOWS_TASK_FOLDER}) failed: {e}"),
+            });
+        }
+    };
+
+    let task = match unsafe { folder.GetTask(&BSTR::from(WINDOWS_TASK_NAME)) } {
+        Ok(t) => t,
+        Err(e) if is_win_not_found(&e) => return Ok(TaskState::Absent),
+        Err(e) => {
+            return Err(HelperError::ServiceIo {
+                detail: format!("ITaskFolder::GetTask({WINDOWS_TASK_NAME}) failed: {e}"),
+            });
+        }
+    };
+
+    // SAFETY: `task` is a valid `IRegisteredTask` COM interface pointer.
+    let enabled = unsafe { task.Enabled() }.map_err(|e| HelperError::ServiceIo {
+        detail: format!("IRegisteredTask::Enabled failed: {e}"),
+    })?;
+    Ok(TaskState::Registered {
+        enabled: enabled.as_bool(),
+    })
+}
+
+fn execute_task_ops(ops: &[TaskLifecycleOp]) -> Result<(), HelperError> {
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let (_com, service) = connect_task_service()?;
+
+    for op in ops {
+        match op {
+            TaskLifecycleOp::EnsureFolder(folder_path) => {
+                let _ = ensure_task_folder(&service, folder_path)?;
+            }
+            TaskLifecycleOp::RegisterTask(spec) => {
+                let folder = ensure_task_folder(&service, &spec.folder_path)?;
+                register_boot_guard_task(&service, &folder, spec)?;
+            }
+            TaskLifecycleOp::SetEnabled(enabled) => {
+                // SAFETY: `service` is connected.
+                let folder = unsafe { service.GetFolder(&BSTR::from(WINDOWS_TASK_FOLDER)) }
+                    .map_err(|e| HelperError::ServiceIo {
+                        detail: format!(
+                            "ITaskService::GetFolder({WINDOWS_TASK_FOLDER}) failed: {e}"
+                        ),
+                    })?;
+                // SAFETY: `folder` is valid.
+                let task =
+                    unsafe { folder.GetTask(&BSTR::from(WINDOWS_TASK_NAME)) }.map_err(|e| {
+                        HelperError::ServiceIo {
+                            detail: format!(
+                                "ITaskFolder::GetTask({WINDOWS_TASK_NAME}) failed: {e}"
+                            ),
+                        }
+                    })?;
+                // SAFETY: `task` is valid; updating `Enabled` flag via COM `put_Enabled`.
+                unsafe { task.SetEnabled(VARIANT_BOOL::from(*enabled)) }.map_err(|e| {
+                    HelperError::ServiceIo {
+                        detail: format!("IRegisteredTask::SetEnabled({enabled}) failed: {e}"),
+                    }
+                })?;
+            }
+            TaskLifecycleOp::DeleteTask {
+                folder_path,
+                task_name,
+            } => {
+                let folder = match unsafe { service.GetFolder(&BSTR::from(folder_path.as_str())) } {
+                    Ok(f) => f,
+                    Err(e) if is_win_not_found(&e) => continue,
+                    Err(e) => {
+                        return Err(HelperError::ServiceIo {
+                            detail: format!("ITaskService::GetFolder({folder_path}) failed: {e}"),
+                        });
+                    }
+                };
+                if let Err(e) = unsafe { folder.DeleteTask(&BSTR::from(task_name.as_str()), 0) }
+                    && !is_win_not_found(&e)
+                {
+                    return Err(HelperError::ServiceIo {
+                        detail: format!("ITaskFolder::DeleteTask({task_name}) failed: {e}"),
+                    });
+                }
+            }
+            TaskLifecycleOp::DeleteFolderIfEmpty(folder_path) => {
+                let root = unsafe { service.GetFolder(&BSTR::from("\\")) }.map_err(|e| {
+                    HelperError::ServiceIo {
+                        detail: format!("ITaskService::GetFolder(\"\\\") failed: {e}"),
+                    }
+                })?;
+                let rel_name = folder_path.trim_start_matches('\\');
+                if !rel_name.is_empty()
+                    && let Err(e) = unsafe { root.DeleteFolder(&BSTR::from(rel_name), 0) }
+                    && !is_win_not_found(&e)
+                {
+                    // Folder may contain user-added tasks; do not fail uninstall if non-empty.
+                    let _ = e;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn ensure_task_folder(
+    service: &ITaskService,
+    folder_path: &str,
+) -> Result<ITaskFolder, HelperError> {
+    // SAFETY: `service` is connected.
+    match unsafe { service.GetFolder(&BSTR::from(folder_path)) } {
+        Ok(existing) => Ok(existing),
+        Err(e) if is_win_not_found(&e) => {
+            // SAFETY: Root folder `\` always exists on Task Scheduler 2.0.
+            let root = unsafe { service.GetFolder(&BSTR::from("\\")) }.map_err(|err| {
+                HelperError::ServiceIo {
+                    detail: format!("ITaskService::GetFolder(\"\\\") failed: {err}"),
+                }
+            })?;
+            let rel_name = folder_path.trim_start_matches('\\');
+            // SAFETY: Creating `\DeckBoot` subfolder with default inherited security descriptor.
+            unsafe { root.CreateFolder(&BSTR::from(rel_name), &VARIANT::default()) }.map_err(
+                |err| HelperError::ServiceIo {
+                    detail: format!("ITaskFolder::CreateFolder({folder_path}) failed: {err}"),
+                },
+            )
+        }
+        Err(e) => Err(HelperError::ServiceIo {
+            detail: format!("ITaskService::GetFolder({folder_path}) failed: {e}"),
+        }),
+    }
+}
+
+fn register_boot_guard_task(
+    service: &ITaskService,
+    folder: &ITaskFolder,
+    spec: &BootGuardTaskSpec,
+) -> Result<(), HelperError> {
+    validate_boot_guard_task_spec(spec)?;
+
+    // SAFETY: `service` is a valid connected `ITaskService`.
+    let task_def = unsafe { service.NewTask(0) }.map_err(|e| HelperError::ServiceIo {
+        detail: format!("ITaskService::NewTask failed: {e}"),
+    })?;
+
+    // 1. RegistrationInfo
+    // SAFETY: `task_def` is valid.
+    let reg_info = unsafe { task_def.RegistrationInfo() }.map_err(|e| HelperError::ServiceIo {
+        detail: format!("ITaskDefinition::RegistrationInfo failed: {e}"),
+    })?;
+    unsafe {
+        reg_info
+            .SetAuthor(&BSTR::from(spec.author.as_str()))
+            .map_err(|e| HelperError::ServiceIo {
+                detail: format!("IRegistrationInfo::SetAuthor failed: {e}"),
+            })?;
+        reg_info
+            .SetDescription(&BSTR::from(spec.description.as_str()))
+            .map_err(|e| HelperError::ServiceIo {
+                detail: format!("IRegistrationInfo::SetDescription failed: {e}"),
+            })?;
+    }
+
+    // 2. Principal: NT AUTHORITY\SYSTEM, SERVICE_ACCOUNT, HIGHEST privileges (zero UAC at boot!)
+    let principal = unsafe { task_def.Principal() }.map_err(|e| HelperError::ServiceIo {
+        detail: format!("ITaskDefinition::Principal failed: {e}"),
+    })?;
+    unsafe {
+        principal
+            .SetUserId(&BSTR::from(spec.principal_user_id.as_str()))
+            .map_err(|e| HelperError::ServiceIo {
+                detail: format!("IPrincipal::SetUserId failed: {e}"),
+            })?;
+        principal
+            .SetLogonType(TASK_LOGON_SERVICE_ACCOUNT)
+            .map_err(|e| HelperError::ServiceIo {
+                detail: format!("IPrincipal::SetLogonType failed: {e}"),
+            })?;
+        principal
+            .SetRunLevel(TASK_RUNLEVEL_HIGHEST)
+            .map_err(|e| HelperError::ServiceIo {
+                detail: format!("IPrincipal::SetRunLevel failed: {e}"),
+            })?;
+    }
+
+    // 3. Settings: CRITICAL battery-friendly configuration for Steam Deck handheld!
+    let settings = unsafe { task_def.Settings() }.map_err(|e| HelperError::ServiceIo {
+        detail: format!("ITaskDefinition::Settings failed: {e}"),
+    })?;
+    unsafe {
+        settings
+            .SetEnabled(VARIANT_BOOL::from(spec.enabled))
+            .map_err(|e| HelperError::ServiceIo {
+                detail: format!("ITaskSettings::SetEnabled failed: {e}"),
+            })?;
+        settings
+            .SetDisallowStartIfOnBatteries(VARIANT_BOOL::from(spec.disallow_start_if_on_batteries))
+            .map_err(|e| HelperError::ServiceIo {
+                detail: format!("ITaskSettings::SetDisallowStartIfOnBatteries failed: {e}"),
+            })?;
+        settings
+            .SetStopIfGoingOnBatteries(VARIANT_BOOL::from(spec.stop_if_going_on_batteries))
+            .map_err(|e| HelperError::ServiceIo {
+                detail: format!("ITaskSettings::SetStopIfGoingOnBatteries failed: {e}"),
+            })?;
+        settings
+            .SetStartWhenAvailable(VARIANT_BOOL::from(spec.start_when_available))
+            .map_err(|e| HelperError::ServiceIo {
+                detail: format!("ITaskSettings::SetStartWhenAvailable failed: {e}"),
+            })?;
+        settings
+            .SetAllowHardTerminate(VARIANT_BOOL::from(spec.allow_hard_terminate))
+            .map_err(|e| HelperError::ServiceIo {
+                detail: format!("ITaskSettings::SetAllowHardTerminate failed: {e}"),
+            })?;
+        if spec.multiple_instances_ignore_new {
+            settings
+                .SetMultipleInstances(TASK_INSTANCES_IGNORE_NEW)
+                .map_err(|e| HelperError::ServiceIo {
+                    detail: format!("ITaskSettings::SetMultipleInstances failed: {e}"),
+                })?;
+        }
+    }
+
+    // 4. Triggers: TASK_TRIGGER_BOOT (+ optional logon fallback)
+    let triggers = unsafe { task_def.Triggers() }.map_err(|e| HelperError::ServiceIo {
+        detail: format!("ITaskDefinition::Triggers failed: {e}"),
+    })?;
+    for trigger_kind in &spec.triggers {
+        match trigger_kind {
+            BootGuardTaskTrigger::Boot => {
+                let trigger = unsafe { triggers.Create(TASK_TRIGGER_BOOT) }.map_err(|e| {
+                    HelperError::ServiceIo {
+                        detail: format!("ITriggerCollection::Create(BOOT) failed: {e}"),
+                    }
+                })?;
+                let boot_trigger: IBootTrigger =
+                    trigger.cast().map_err(|e| HelperError::ServiceIo {
+                        detail: format!("failed to cast ITrigger to IBootTrigger: {e}"),
+                    })?;
+                unsafe {
+                    boot_trigger
+                        .SetId(&BSTR::from("DeckBootBootTrigger"))
+                        .map_err(|e| HelperError::ServiceIo {
+                            detail: format!("IBootTrigger::SetId failed: {e}"),
+                        })?;
+                    boot_trigger
+                        .SetEnabled(VARIANT_BOOL::from(true))
+                        .map_err(|e| HelperError::ServiceIo {
+                            detail: format!("IBootTrigger::SetEnabled failed: {e}"),
+                        })?;
+                }
+            }
+            BootGuardTaskTrigger::LogonFallback => {
+                let trigger = unsafe { triggers.Create(TASK_TRIGGER_LOGON) }.map_err(|e| {
+                    HelperError::ServiceIo {
+                        detail: format!("ITriggerCollection::Create(LOGON) failed: {e}"),
+                    }
+                })?;
+                let logon_trigger: ILogonTrigger =
+                    trigger.cast().map_err(|e| HelperError::ServiceIo {
+                        detail: format!("failed to cast ITrigger to ILogonTrigger: {e}"),
+                    })?;
+                unsafe {
+                    logon_trigger
+                        .SetId(&BSTR::from("DeckBootLogonFallbackTrigger"))
+                        .map_err(|e| HelperError::ServiceIo {
+                            detail: format!("ILogonTrigger::SetId failed: {e}"),
+                        })?;
+                    logon_trigger
+                        .SetEnabled(VARIANT_BOOL::from(true))
+                        .map_err(|e| HelperError::ServiceIo {
+                            detail: format!("ILogonTrigger::SetEnabled failed: {e}"),
+                        })?;
+                }
+            }
+        }
+    }
+
+    // 5. Action: IExecAction running `%ProgramData%\DeckBoot\deckboot-helper.exe boot-guard`
+    let actions = unsafe { task_def.Actions() }.map_err(|e| HelperError::ServiceIo {
+        detail: format!("ITaskDefinition::Actions failed: {e}"),
+    })?;
+    let action =
+        unsafe { actions.Create(TASK_ACTION_EXEC) }.map_err(|e| HelperError::ServiceIo {
+            detail: format!("IActionCollection::Create(EXEC) failed: {e}"),
+        })?;
+    let exec_action: IExecAction = action.cast().map_err(|e| HelperError::ServiceIo {
+        detail: format!("failed to cast IAction to IExecAction: {e}"),
+    })?;
+    unsafe {
+        exec_action
+            .SetPath(&BSTR::from(spec.exec_path.as_str()))
+            .map_err(|e| HelperError::ServiceIo {
+                detail: format!("IExecAction::SetPath failed: {e}"),
+            })?;
+        exec_action
+            .SetArguments(&BSTR::from(spec.exec_arguments.as_str()))
+            .map_err(|e| HelperError::ServiceIo {
+                detail: format!("IExecAction::SetArguments failed: {e}"),
+            })?;
+    }
+
+    // 6. Register into `\DeckBoot\BootGuard` with TASK_CREATE_OR_UPDATE
+    let empty = VARIANT::default();
+    let system_user = VARIANT::from(BSTR::from(spec.principal_user_id.as_str()));
+    unsafe {
+        folder.RegisterTaskDefinition(
+            &BSTR::from(spec.task_name.as_str()),
+            &task_def,
+            TASK_CREATE_OR_UPDATE.0,
+            &system_user,
+            &empty,
+            TASK_LOGON_SERVICE_ACCOUNT,
+            &empty,
+        )
+    }
+    .map_err(|e| HelperError::ServiceIo {
+        detail: format!(
+            "ITaskFolder::RegisterTaskDefinition({}) failed: {e}",
+            spec.full_path
+        ),
+    })?;
+
+    Ok(())
+}

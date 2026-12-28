@@ -204,7 +204,151 @@ deckboot-helper boot-guard [--sandbox-root <dir>]",
     );
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn run_cli() -> Result<(), String> {
+    use std::fs;
+
+    use deckboot_helper::windows::{WindowsPlatform, is_process_elevated, relaunch_elevated_uac};
+    use deckboot_helper::windows_logic::{
+        WindowsCliAction, WindowsCliCommand, build_uac_elevation_plan, parse_windows_cli_args,
+    };
+    use deckboot_helper::{HelperCore, InstallRequest, UninstallRequest};
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match parse_windows_cli_args(&args)? {
+        WindowsCliAction::Version => {
+            println!("{}", deckboot_helper::banner());
+            Ok(())
+        }
+        WindowsCliAction::Help => {
+            print_windows_usage();
+            Ok(())
+        }
+        WindowsCliAction::Run {
+            command,
+            elevate_if_needed,
+        } => {
+            let elevated = is_process_elevated().map_err(|e| e.to_string())?;
+            if !elevated {
+                if elevate_if_needed {
+                    let current_exe = std::env::current_exe()
+                        .map_err(|e| format!("failed to locate current helper executable: {e}"))?;
+                    let plan = build_uac_elevation_plan(&current_exe.to_string_lossy(), &command)
+                        .map_err(|e| e.to_string())?;
+                    let exit_code = relaunch_elevated_uac(&plan).map_err(|e| e.to_string())?;
+                    if exit_code == 0 {
+                        return Ok(());
+                    }
+                    return Err(format!(
+                        "elevated helper process exited with code {exit_code}"
+                    ));
+                }
+                return Err(
+                    "Administrator elevation is required for UEFI NVRAM, Host ESP, and Task Scheduler operations; re-run as Administrator or pass --elevate".to_string(),
+                );
+            }
+
+            let core = HelperCore::new(WindowsPlatform::live());
+            match command {
+                WindowsCliCommand::Preflight => {
+                    let report = core.preflight().map_err(|e| e.to_string())?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                    );
+                    if !report.ok {
+                        return Err("preflight check failed".to_string());
+                    }
+                }
+                WindowsCliCommand::Status => {
+                    let status = core.status().map_err(|e| e.to_string())?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
+                    );
+                }
+                WindowsCliCommand::Install {
+                    efi_source_path,
+                    enable_boot_guard,
+                    config_path,
+                } => {
+                    let initial_config_toml = match config_path {
+                        Some(path) => Some(
+                            fs::read_to_string(&path)
+                                .map_err(|e| format!("failed to read config file '{path}': {e}"))?,
+                        ),
+                        None => None,
+                    };
+                    let report = core
+                        .install(InstallRequest {
+                            efi_source_path,
+                            enable_boot_guard,
+                            initial_config_toml,
+                        })
+                        .map_err(|e| e.to_string())?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                    );
+                }
+                WindowsCliCommand::Uninstall { keep_snapshots } => {
+                    let report = core
+                        .uninstall(UninstallRequest { keep_snapshots })
+                        .map_err(|e| e.to_string())?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                    );
+                }
+                WindowsCliCommand::SetBootGuard { enabled } => {
+                    let report = core.set_boot_guard(enabled).map_err(|e| e.to_string())?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                    );
+                }
+                WindowsCliCommand::WriteConfig { config_path } => {
+                    let toml_content = fs::read_to_string(&config_path)
+                        .map_err(|e| format!("failed to read config file '{config_path}': {e}"))?;
+                    let report = core
+                        .write_config(&toml_content)
+                        .map_err(|e| e.to_string())?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                    );
+                }
+                WindowsCliCommand::BootGuard => {
+                    // Read-only status probe hook; full silent self-heal engine is delivered in #11.
+                    let status = core.status().map_err(|e| e.to_string())?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+fn print_windows_usage() {
+    println!(
+        "{}\n\n\
+Usage:\n  \
+deckboot-helper preflight [--elevate]\n  \
+deckboot-helper status [--elevate]\n  \
+deckboot-helper install --efi <path> [--enable-boot-guard] [--config <path>] [--elevate]\n  \
+deckboot-helper uninstall [--keep-snapshots] [--elevate]\n  \
+deckboot-helper set-boot-guard (--enable | --disable) [--elevate]\n  \
+deckboot-helper write-config --config <path> [--elevate]\n  \
+deckboot-helper boot-guard",
+        deckboot_helper::banner()
+    );
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn run_cli() -> Result<(), String> {
     println!("{}", deckboot_helper::banner());
     Ok(())

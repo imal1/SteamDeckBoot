@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::core::sha256_hex;
-use crate::model::{DECKBOOT_ESP_REL_DIR, HelperError, HostEspCandidate};
+use crate::model::{HelperError, HostEspCandidate};
 use crate::traits::EspBackend;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -163,7 +163,7 @@ impl EspBackend for FsEspBackend {
     fn remove_deckboot_dir(&self, esp: &HostEspCandidate) -> Result<bool, HelperError> {
         let esp_root = Path::new(&esp.mount_path);
         let efi_dir = esp_root.join("EFI");
-        let deckboot_dir = esp_root.join(DECKBOOT_ESP_REL_DIR);
+        let deckboot_dir = deckboot_dir_path(esp_root);
 
         if let Ok(meta) = fs::symlink_metadata(&efi_dir)
             && meta.file_type().is_symlink()
@@ -242,13 +242,18 @@ fn validate_safe_relative_path(raw: &str) -> Result<PathBuf, HelperError> {
     Ok(clean)
 }
 
+fn deckboot_dir_path(esp_root: &Path) -> PathBuf {
+    // Join component-by-component so Windows `\\?\Volume{GUID}\` paths always receive `\` separators.
+    esp_root.join("EFI").join("deckboot")
+}
+
 fn resolve_confined_deckboot_path(
     esp_root: &Path,
     rel_name: &str,
     check_existing_ancestors: bool,
 ) -> Result<PathBuf, HelperError> {
     let clean_rel = validate_safe_relative_path(rel_name)?;
-    let deckboot_dir = esp_root.join(DECKBOOT_ESP_REL_DIR);
+    let deckboot_dir = deckboot_dir_path(esp_root);
     let target = deckboot_dir.join(clean_rel);
     if check_existing_ancestors {
         ensure_no_symlinks_between(esp_root, &target)?;
@@ -258,7 +263,7 @@ fn resolve_confined_deckboot_path(
 
 fn ensure_confined_deckboot_dir(esp_root: &Path) -> Result<PathBuf, HelperError> {
     let efi_dir = esp_root.join("EFI");
-    let deckboot_dir = esp_root.join(DECKBOOT_ESP_REL_DIR);
+    let deckboot_dir = deckboot_dir_path(esp_root);
     ensure_no_symlinks_between(esp_root, &deckboot_dir)?;
     fs::create_dir_all(&deckboot_dir).map_err(|e| HelperError::StorageIo {
         detail: format!("failed to create {}: {e}", deckboot_dir.display()),

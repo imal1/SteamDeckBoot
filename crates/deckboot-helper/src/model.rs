@@ -46,6 +46,27 @@ pub const UNIT_HELPER_SOCKET: &str = "deckboot-helper.socket";
 pub const UNIT_HELPER_SERVICE: &str = "deckboot-helper.service";
 pub const UNIT_BOOT_GUARD_SERVICE: &str = "deckboot-guard.service";
 
+/// Canonical Windows persistent helper directory under `%ProgramData%` (ADR-0008).
+pub const WINDOWS_PROGRAM_DATA_SUBDIR: &str = "DeckBoot";
+
+/// Canonical Windows default persistent helper directory when `%ProgramData%` is `C:\ProgramData`.
+pub const WINDOWS_DEFAULT_PROGRAM_DATA: &str = "C:\\ProgramData";
+
+/// Canonical Windows deployed helper executable filename.
+pub const WINDOWS_HELPER_EXE_NAME: &str = "deckboot-helper.exe";
+
+/// Canonical Windows Task Scheduler 2.0 folder path for DeckBoot tasks.
+pub const WINDOWS_TASK_FOLDER: &str = "\\DeckBoot";
+
+/// Canonical Windows Task Scheduler 2.0 Boot Guard task name.
+pub const WINDOWS_TASK_NAME: &str = "BootGuard";
+
+/// Canonical Windows Task Scheduler 2.0 full Boot Guard task path (`\DeckBoot\BootGuard`).
+pub const WINDOWS_TASK_FULL_PATH: &str = "\\DeckBoot\\BootGuard";
+
+/// Canonical Windows Task Scheduler principal SID/account for silent boot-time Boot Guard.
+pub const WINDOWS_TASK_SYSTEM_ACCOUNT: &str = "NT AUTHORITY\\SYSTEM";
+
 /// UEFI Secure Boot firmware state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(target_os = "linux", derive(zlink::introspect::Type))]

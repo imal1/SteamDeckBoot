@@ -6,6 +6,9 @@ pub mod fs_esp;
 pub mod linux;
 pub mod model;
 pub mod traits;
+#[cfg(windows)]
+pub mod windows;
+pub mod windows_logic;
 
 use boot_config::{VERSION, component_banner};
 
@@ -23,7 +26,9 @@ pub use crate::model::{
     MIN_ESP_FREE_BYTES, PreflightReport, RemovedServiceInfo, STEAMOS_HELPER_SOCKET,
     STEAMOS_OPT_DIR, STEAMOS_SNAPSHOT_DIR, STEAMOS_SYSTEMD_DIR, SecureBootState,
     UNIT_BOOT_GUARD_SERVICE, UNIT_HELPER_SERVICE, UNIT_HELPER_SOCKET, UninstallReport,
-    UninstallRequest, WriteConfigReport,
+    UninstallRequest, WINDOWS_DEFAULT_PROGRAM_DATA, WINDOWS_HELPER_EXE_NAME,
+    WINDOWS_PROGRAM_DATA_SUBDIR, WINDOWS_TASK_FOLDER, WINDOWS_TASK_FULL_PATH, WINDOWS_TASK_NAME,
+    WINDOWS_TASK_SYSTEM_ACCOUNT, WriteConfigReport,
 };
 pub use crate::traits::{
     EspBackend, FirmwareBackend, HelperDispatch, HelperPlatform, HostProbe, ServiceBackend,
