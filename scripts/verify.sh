@@ -70,6 +70,7 @@ cargo clippy --target x86_64-unknown-uefi "${UEFI_CRATES[@]}" -- -D warnings
 cargo clippy --target x86_64-unknown-uefi -p deckboot-efi --features smoke-shutdown -- -D warnings
 cargo clippy --target x86_64-unknown-uefi -p deckboot-efi --features smoke-discovery -- -D warnings
 cargo clippy --target x86_64-unknown-uefi -p deckboot-efi --features smoke-menu -- -D warnings
+cargo clippy --target x86_64-unknown-uefi -p deckboot-efi --features smoke-loop-guard -- -D warnings
 cargo clippy --target x86_64-unknown-uefi -p deckboot-efi --features smoke-chainload -- -D warnings
 cargo clippy --target x86_64-unknown-uefi -p deckboot-efi --features smoke-chainload-target -- -D warnings
 cargo clippy --target x86_64-unknown-uefi -p deckboot-efi --features "bench-tiny-skia smoke-shutdown" -- -D warnings
@@ -84,6 +85,7 @@ else
   "${SCRIPT_DIR}/smoke-discovery.sh"
   "${SCRIPT_DIR}/smoke-chainload.sh"
   "${SCRIPT_DIR}/smoke-menu.sh"
+  "${SCRIPT_DIR}/smoke-loop-guard.sh"
   "${SCRIPT_DIR}/smoke-qemu.sh" --package uefi-probe
   "${SCRIPT_DIR}/smoke-uefi-probe.sh"
 fi

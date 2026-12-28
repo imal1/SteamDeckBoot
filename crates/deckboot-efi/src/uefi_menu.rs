@@ -14,9 +14,11 @@ use core::fmt::Write as _;
 use core::slice;
 use core::time::Duration;
 
-use boot_config::{BootConfig, LoadedConfig, MAX_CONFIG_BYTES, UEFI_CONFIG_PATH, VERSION};
+use boot_config::{
+    BootConfig, BootLoopState, LoadedConfig, MAX_CONFIG_BYTES, UEFI_CONFIG_PATH, VERSION,
+};
 use boot_render::{
-    FrameSurface, MenuBanner, PanelRotation, card_hit_index, detect_panel_rotation,
+    BannerLevel, FrameSurface, MenuBanner, PanelRotation, card_hit_index, detect_panel_rotation,
     render_ascii_emergency_screen, render_ascii_emergency_text, sha256_hex,
 };
 use uefi::boot::{
@@ -37,17 +39,20 @@ use uefi::table::cfg::ConfigTableEntry;
 use uefi::{CString16, Handle, Status};
 
 use crate::discovery::{BootTarget, ScanMode};
+use crate::loop_guard::{
+    GuardedMenuStep, LoopGuardSession, StartupGuardDecision, StartupPauseCause,
+};
 use crate::menu::{
-    MenuAction, MenuController, MenuInputEvent, NoopUsbHidNavFallback, PointerNavFilter,
-    RawUefiKey, RenderMode, SmbiosTableSpan, UsbHidNavFallback, extract_smbios_product_name,
-    normalize_key, normalize_touch_to_logical, parse_smbios3_entry_point,
-    parse_smbios21_entry_point,
+    MenuController, MenuInputEvent, NoopUsbHidNavFallback, PointerNavFilter, RawUefiKey,
+    RenderMode, SmbiosTableSpan, UsbHidNavFallback, extract_smbios_product_name, normalize_key,
+    normalize_touch_to_logical, parse_smbios3_entry_point, parse_smbios21_entry_point,
 };
 use crate::uefi_discovery::discover_uefi_targets;
+use crate::uefi_state::UefiStateFileBackend;
 
 const MAX_SMBIOS_TABLE_LEN: usize = 4 * 1024 * 1024;
 const MAX_EVENTS_PER_TICK: usize = 16;
-const POLL_INTERVAL_MS: u64 = 50;
+const POLL_STALL_MS: u64 = 20;
 
 /// Startup hooks passed into [`run_menu_session`] by `#6` (chainload error banner) and
 /// `#8` (Boot-Loop Guard pause reason).
@@ -56,6 +61,7 @@ pub struct UefiMenuOptions {
     pub initial_banner: Option<MenuBanner>,
     pub pause_countdown_reason: Option<String>,
     pub emit_smoke_trace: bool,
+    pub emit_loop_guard_trace: bool,
 }
 
 /// Terminal decision returned to the UEFI entrypoint once the user confirms a Boot Target
@@ -65,7 +71,9 @@ pub enum MenuSessionOutcome {
     BootTarget {
         target: Box<BootTarget>,
         use_bootnext: bool,
-        config: Option<BootConfig>,
+        config: Option<Box<BootConfig>>,
+        triggered_by_countdown: bool,
+        armed_state: Option<Box<BootLoopState>>,
     },
     EnterBios,
     Exit,
@@ -337,44 +345,88 @@ pub fn run_menu_session_with_hid<H: UsbHidNavFallback>(
     let mut gop_ctx = select_primary_gop(smbios_product.as_deref(), &loaded_config);
 
     let mut controller = MenuController::new(loaded_config, report, gop_ctx.is_some());
-    if let Some(reason) = options.pause_countdown_reason {
-        controller.pause_countdown(reason);
-    } else if let Some(banner) = options.initial_banner {
-        match banner.level {
-            boot_render::BannerLevel::Error => controller.set_error_banner(banner.text),
-            boot_render::BannerLevel::Warning => controller.set_warning_banner(banner.text),
-            boot_render::BannerLevel::Info => {}
-        }
-    }
-
     let mut input_handles = collect_input_handles();
     let mut pointer_filter = PointerNavFilter::default();
     let mut prev_touch_active = false;
     let mut blt_scratch = Vec::new();
 
-    // Render initial frame before polling inputs.
+    // Detect any held/buffered input at boot entry before evaluating auto-countdown (#8).
+    let initial_input_held = probe_initial_input_held(&input_handles, hid_fallback);
+
+    let external_pause_text = options.pause_countdown_reason.clone().or_else(|| {
+        options.initial_banner.as_ref().and_then(|b| {
+            if matches!(b.level, BannerLevel::Error) {
+                Some(b.text.clone())
+            } else {
+                None
+            }
+        })
+    });
+
+    let mut state_backend = UefiStateFileBackend::new();
+    let mut guard_session = LoopGuardSession::new();
+    let startup_decision = guard_session.apply_startup(
+        &mut state_backend,
+        &mut controller,
+        initial_input_held,
+        external_pause_text.as_deref(),
+    );
+
+    // Preserve explicit caller banner styling (e.g. red Error banner from synchronous chainload failure).
+    if let Some(banner) = options.initial_banner {
+        match banner.level {
+            BannerLevel::Error => controller.set_error_banner(banner.text),
+            BannerLevel::Warning => {
+                if matches!(
+                    startup_decision,
+                    StartupGuardDecision::StartCountdown { .. }
+                ) {
+                    controller.set_warning_banner(banner.text);
+                }
+            }
+            BannerLevel::Info => {}
+        }
+    }
+
+    if options.emit_loop_guard_trace {
+        let (decision_tag, cause_tag, timeout_val) = match &startup_decision {
+            StartupGuardDecision::StartCountdown { timeout_secs, .. } => {
+                ("countdown", "clean", *timeout_secs)
+            }
+            StartupGuardDecision::StayInMenu { pause_cause, .. } => {
+                ("paused", startup_pause_cause_tag(pause_cause), 0)
+            }
+        };
+        let banner_str = controller.banner().map_or("", |b| b.text.as_str());
+        write_diag_line(
+            gop_ctx.is_some(),
+            &format!(
+                "[LOOP_GUARD_STARTUP] decision={decision_tag} cause={cause_tag} timeout={timeout_val} held_input={initial_input_held} banner=\"{banner_str}\""
+            ),
+        );
+    }
+
+    // Render initial frame before entering the interactive poll loop.
     present_menu_frame(
         &mut controller,
         gop_ctx.as_ref(),
         &mut blt_scratch,
         options.emit_smoke_trace,
     );
-    if options.emit_smoke_trace {
+    if options.emit_smoke_trace || options.emit_loop_guard_trace {
         write_diag_line(gop_ctx.is_some(), "[MENU_READY]");
     }
 
-    // Create periodic 50ms UEFI timer event for countdown pacing (cleanly cancelled on exit).
+    // Create 1-second periodic UEFI timer event (`10_000_000` x 100ns) for real-time countdown
+    // without touching NVRAM (`get_next_monotonic_count`) or coarse RTC (`get_time`).
     // SAFETY: `EventType::TIMER` with no notification callback is safe in UEFI boot services.
     let timer_event =
         unsafe { boot::create_event(EventType::TIMER, Tpl::APPLICATION, None, None) }.ok();
     if let Some(ref timer) = timer_event {
-        let _ = boot::set_timer(
-            timer,
-            TimerTrigger::Periodic(Duration::from_millis(POLL_INTERVAL_MS)),
-        );
+        let _ = boot::set_timer(timer, TimerTrigger::Periodic(Duration::from_secs(1)));
     }
 
-    let mut elapsed_ms = 0u64;
+    let mut fallback_elapsed_ms = 0u64;
     let mut batch = Vec::new();
     let outcome = loop {
         batch.clear();
@@ -398,12 +450,26 @@ pub fn run_menu_session_with_hid<H: UsbHidNavFallback>(
                     &format!("[MENU_INPUT] event={}", event.as_str()),
                 );
             }
-            match controller.handle_input(event) {
-                MenuAction::None => {}
-                MenuAction::Redraw => {
+            let had_countdown = controller.countdown_secs().is_some();
+            let step = guard_session.on_input(&mut state_backend, &mut controller, event);
+            if had_countdown
+                && controller.countdown_secs().is_none()
+                && options.emit_loop_guard_trace
+            {
+                write_diag_line(
+                    gop_ctx.is_some(),
+                    &format!(
+                        "[LOOP_GUARD_CANCELLED] event={} remaining=none",
+                        event.as_str()
+                    ),
+                );
+            }
+            match step {
+                GuardedMenuStep::None => {}
+                GuardedMenuStep::Redraw => {
                     needs_redraw = true;
                 }
-                MenuAction::RequestDeepScan => {
+                GuardedMenuStep::RequestDeepScan => {
                     present_menu_frame(
                         &mut controller,
                         gop_ctx.as_ref(),
@@ -434,8 +500,8 @@ pub fn run_menu_session_with_hid<H: UsbHidNavFallback>(
                     }
                     needs_redraw = true;
                 }
-                MenuAction::RequestBiosSetup => {
-                    if options.emit_smoke_trace {
+                GuardedMenuStep::RequestBiosSetup => {
+                    if options.emit_smoke_trace && !options.emit_loop_guard_trace {
                         write_diag_line(gop_ctx.is_some(), "[MENU_ACTION] bios_setup");
                         needs_redraw = true;
                     } else {
@@ -443,9 +509,11 @@ pub fn run_menu_session_with_hid<H: UsbHidNavFallback>(
                         break;
                     }
                 }
-                MenuAction::BootTarget {
+                GuardedMenuStep::LaunchBootTarget {
                     target,
                     use_bootnext,
+                    triggered_by_countdown,
+                    armed_state,
                 } => {
                     if options.emit_smoke_trace {
                         write_diag_line(
@@ -456,10 +524,21 @@ pub fn run_menu_session_with_hid<H: UsbHidNavFallback>(
                             ),
                         );
                     }
+                    if options.emit_loop_guard_trace {
+                        write_diag_line(
+                            gop_ctx.is_some(),
+                            &format!(
+                                "[LOOP_GUARD_MANUAL_BOOT] target_id={} label=\"{}\" bootnext={}",
+                                target.id, target.label, use_bootnext
+                            ),
+                        );
+                    }
                     terminal_outcome = Some(MenuSessionOutcome::BootTarget {
                         target,
                         use_bootnext,
-                        config: controller.config().cloned(),
+                        config: controller.config().cloned().map(Box::new),
+                        triggered_by_countdown,
+                        armed_state: armed_state.map(Box::new),
                     });
                     break;
                 }
@@ -470,31 +549,75 @@ pub fn run_menu_session_with_hid<H: UsbHidNavFallback>(
             break done;
         }
 
-        // Advance countdown only when periodic timer fires (or fallback stall cadence).
-        let ticked = match timer_event {
+        // Advance countdown strictly on 1-second UEFI timer event (or stall fallback if timer unavailable).
+        let second_elapsed = match timer_event {
             Some(ref timer) => boot::check_event(timer).unwrap_or(false),
-            None => true,
+            None => {
+                fallback_elapsed_ms = fallback_elapsed_ms.saturating_add(POLL_STALL_MS);
+                if fallback_elapsed_ms >= 1000 {
+                    fallback_elapsed_ms %= 1000;
+                    true
+                } else {
+                    false
+                }
+            }
         };
-        if ticked {
-            elapsed_ms = elapsed_ms.saturating_add(POLL_INTERVAL_MS);
-            if elapsed_ms >= 1000 {
-                elapsed_ms %= 1000;
-                match controller.tick_countdown_second() {
-                    MenuAction::Redraw => needs_redraw = true,
-                    MenuAction::BootTarget {
+
+        if second_elapsed {
+            let was_counting = controller.countdown_secs().is_some();
+            match guard_session.on_countdown_tick(&mut state_backend, &mut controller) {
+                GuardedMenuStep::Redraw => {
+                    needs_redraw = true;
+                    if options.emit_loop_guard_trace {
+                        let banner_str = controller.banner().map_or("", |b| b.text.as_str());
+                        if let Some(rem) = controller.countdown_secs() {
+                            write_diag_line(
+                                gop_ctx.is_some(),
+                                &format!(
+                                    "[LOOP_GUARD_TICK] remaining={rem} banner=\"{banner_str}\""
+                                ),
+                            );
+                        } else if was_counting {
+                            write_diag_line(
+                                gop_ctx.is_some(),
+                                &format!("[LOOP_GUARD_PAUSED_WRITE_ERR] reason=\"{banner_str}\""),
+                            );
+                        }
+                    }
+                }
+                GuardedMenuStep::LaunchBootTarget {
+                    target,
+                    use_bootnext,
+                    triggered_by_countdown,
+                    armed_state,
+                } => {
+                    if options.emit_loop_guard_trace {
+                        let guarded = controller
+                            .config()
+                            .is_some_and(|c| c.is_boot_guard_target(&target.id));
+                        write_diag_line(
+                            gop_ctx.is_some(),
+                            &format!(
+                                "[LOOP_GUARD_AUTO_BOOT] target_id={} label=\"{}\" guarded={} armed={} bootnext={}",
+                                target.id,
+                                target.label,
+                                guarded,
+                                armed_state.is_some(),
+                                use_bootnext
+                            ),
+                        );
+                    }
+                    break MenuSessionOutcome::BootTarget {
                         target,
                         use_bootnext,
-                    } => {
-                        break MenuSessionOutcome::BootTarget {
-                            target,
-                            use_bootnext,
-                            config: controller.config().cloned(),
-                        };
-                    }
-                    MenuAction::None
-                    | MenuAction::RequestDeepScan
-                    | MenuAction::RequestBiosSetup => {}
+                        config: controller.config().cloned().map(Box::new),
+                        triggered_by_countdown,
+                        armed_state: armed_state.map(Box::new),
+                    };
                 }
+                GuardedMenuStep::None
+                | GuardedMenuStep::RequestDeepScan
+                | GuardedMenuStep::RequestBiosSetup => {}
             }
         }
 
@@ -507,7 +630,7 @@ pub fn run_menu_session_with_hid<H: UsbHidNavFallback>(
             );
         }
 
-        boot::stall(Duration::from_millis(16));
+        boot::stall(Duration::from_millis(POLL_STALL_MS));
     };
 
     if let Some(timer) = timer_event {
@@ -856,27 +979,38 @@ fn poll_uefi_inputs<H: UsbHidNavFallback>(
     }
 
     // 3. Poll SimplePointer handles (single bounded read per handle).
+    //    Any pointer motion or button press also cancels an active countdown (#8).
     for &handle in &handles.pointer {
         if let Ok(mut ptr) = open_protocol_get::<Pointer>(handle)
             && let Ok(Some(state)) = ptr.read_state()
-            && let Some(ev) =
-                pointer_filter.feed(state.relative_movement_y, bool::from(state.left_button))
         {
-            out.push(ev);
+            if let Some(ev) =
+                pointer_filter.feed(state.relative_movement_y, bool::from(state.left_button))
+            {
+                out.push(ev);
+            } else if controller.countdown_secs().is_some()
+                && (state.relative_movement_x != 0
+                    || state.relative_movement_y != 0
+                    || state.relative_movement_z != 0
+                    || bool::from(state.left_button)
+                    || bool::from(state.right_button))
+            {
+                out.push(MenuInputEvent::CancelCountdown);
+            }
         }
     }
 
     // 4. Poll AbsolutePointer touchscreen handles (single bounded read per handle),
     //    mapping raw coordinates through inverse PanelRotation into logical menu card hit-tests.
-    if let Some(ctx) = gop_ctx {
-        for &handle in &handles.abs_pointer {
-            if let Ok(mut abs) = open_protocol_get::<AbsolutePointer>(handle) {
-                let mode = *abs.mode();
-                if let Ok(Some(state)) = abs.read_state() {
-                    let active = (state.active_buttons & 0x1) != 0;
-                    let rising_tap = active && !*prev_touch_active;
-                    *prev_touch_active = active;
-                    if rising_tap
+    for &handle in &handles.abs_pointer {
+        if let Ok(mut abs) = open_protocol_get::<AbsolutePointer>(handle) {
+            let mode = *abs.mode();
+            if let Ok(Some(state)) = abs.read_state() {
+                let active = (state.active_buttons & 0x1) != 0;
+                let rising_tap = active && !*prev_touch_active;
+                *prev_touch_active = active;
+                if rising_tap {
+                    if let Some(ctx) = gop_ctx
                         && let Some((lx, ly)) = normalize_touch_to_logical(
                             state.current_x,
                             state.current_y,
@@ -902,6 +1036,8 @@ fn poll_uefi_inputs<H: UsbHidNavFallback>(
                         } else {
                             out.push(MenuInputEvent::CancelCountdown);
                         }
+                    } else if controller.countdown_secs().is_some() {
+                        out.push(MenuInputEvent::CancelCountdown);
                     }
                 }
             }
@@ -911,6 +1047,106 @@ fn poll_uefi_inputs<H: UsbHidNavFallback>(
     // 5. Optional USB HID controller fallback poll (no-op unless enabled after #2).
     if let Some(ev) = hid_fallback.poll_nav_event() {
         out.push(ev);
+    }
+}
+
+/// Probes and drains any buffered/held input present immediately on Boot Manager entry (`#8`),
+/// so holding any key, pointer button, touch, or HID button pauses auto-countdown cleanly
+/// without unintentionally triggering `Confirm`.
+fn probe_initial_input_held<H: UsbHidNavFallback>(
+    handles: &UefiInputHandles,
+    hid_fallback: &mut H,
+) -> bool {
+    let mut detected = false;
+    let mut polled_con_in = false;
+
+    for &handle in &handles.input_ex {
+        if handle.as_ptr() != handles.con_in_ptr {
+            continue;
+        }
+        polled_con_in = true;
+        if let Ok(mut ex) = open_protocol_get::<InputEx>(handle) {
+            for _ in 0..MAX_EVENTS_PER_TICK {
+                let Ok(Some(_)) = ex.read_key() else {
+                    break;
+                };
+                detected = true;
+            }
+        }
+    }
+    if !polled_con_in {
+        system::with_stdin(|stdin| {
+            for _ in 0..MAX_EVENTS_PER_TICK {
+                let Ok(Some(_)) = stdin.read_key() else {
+                    break;
+                };
+                detected = true;
+            }
+        });
+    }
+
+    for &handle in &handles.input_ex {
+        if handle.as_ptr() == handles.con_in_ptr {
+            continue;
+        }
+        if let Ok(mut ex) = open_protocol_get::<InputEx>(handle) {
+            for _ in 0..MAX_EVENTS_PER_TICK {
+                let Ok(Some(_)) = ex.read_key() else {
+                    break;
+                };
+                detected = true;
+            }
+        }
+    }
+    for &handle in &handles.input {
+        if handle.as_ptr() == handles.con_in_ptr || handles.input_ex.contains(&handle) {
+            continue;
+        }
+        if let Ok(mut inp) = open_protocol_get::<Input>(handle) {
+            for _ in 0..MAX_EVENTS_PER_TICK {
+                let Ok(Some(_)) = inp.read_key() else {
+                    break;
+                };
+                detected = true;
+            }
+        }
+    }
+
+    for &handle in &handles.pointer {
+        if let Ok(mut ptr) = open_protocol_get::<Pointer>(handle)
+            && let Ok(Some(state)) = ptr.read_state()
+            && (bool::from(state.left_button) || bool::from(state.right_button))
+        {
+            detected = true;
+        }
+    }
+
+    for &handle in &handles.abs_pointer {
+        if let Ok(mut abs) = open_protocol_get::<AbsolutePointer>(handle)
+            && let Ok(Some(state)) = abs.read_state()
+            && (state.active_buttons & 0x1) != 0
+        {
+            detected = true;
+        }
+    }
+
+    if hid_fallback.poll_nav_event().is_some() {
+        detected = true;
+    }
+
+    detected
+}
+
+const fn startup_pause_cause_tag(cause: &StartupPauseCause) -> &'static str {
+    match cause {
+        StartupPauseCause::ExternalPauseReason { .. } => "external_pause",
+        StartupPauseCause::HeldInputAtStartup => "held_input",
+        StartupPauseCause::TimeoutDisabled => "timeout_zero",
+        StartupPauseCause::NoTargets => "no_targets",
+        StartupPauseCause::PreviousUnconfirmedGuardedBoot { .. } => "unconfirmed_guarded_boot",
+        StartupPauseCause::PreviouslyPausedAfterFailure { .. } => "paused_after_failure",
+        StartupPauseCause::CorruptStateFile { .. } => "corrupt_state_bin",
+        StartupPauseCause::StateReadError { .. } => "state_read_error",
     }
 }
 
