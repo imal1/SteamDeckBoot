@@ -18,7 +18,7 @@ use deckboot_helper::{
 fn minimal_valid_uefi_pe(extra_payload: &[u8]) -> Vec<u8> {
     let pe_offset: usize = 0x80;
     let opt_hdr_offset = pe_offset + 24;
-    let total_len = (opt_hdr_offset + 0x70 + extra_payload.len()).max(512);
+    let total_len = (0x200 + extra_payload.len()).max(1024);
     let mut buf = vec![0u8; total_len];
     // DOS header
     buf[0..2].copy_from_slice(b"MZ");
@@ -31,8 +31,18 @@ fn minimal_valid_uefi_pe(extra_payload: &[u8]) -> Vec<u8> {
     // Optional Header PE32+: Magic = 0x020B, Subsystem (offset +68) = 10 (EFI Application)
     buf[opt_hdr_offset..opt_hdr_offset + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
     buf[opt_hdr_offset + 68..opt_hdr_offset + 70].copy_from_slice(&10u16.to_le_bytes());
-    let payload_start = opt_hdr_offset + 0x70;
-    buf[payload_start..payload_start + extra_payload.len()].copy_from_slice(extra_payload);
+    buf[pe_offset + 6] = 1;
+    buf[pe_offset + 22] = 2;
+    buf[opt_hdr_offset + 16..opt_hdr_offset + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[opt_hdr_offset + 56..opt_hdr_offset + 60].copy_from_slice(&0x2000u32.to_le_bytes());
+    buf[opt_hdr_offset + 60..opt_hdr_offset + 64].copy_from_slice(&0x200u32.to_le_bytes());
+    let section = opt_hdr_offset + 0x70;
+    buf[section..section + 5].copy_from_slice(b".text");
+    buf[section + 12..section + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[section + 16..section + 20].copy_from_slice(&512u32.to_le_bytes());
+    buf[section + 20..section + 24].copy_from_slice(&512u32.to_le_bytes());
+    buf[section + 36..section + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+    buf[0x200..0x200 + extra_payload.len()].copy_from_slice(extra_payload);
     buf
 }
 
@@ -743,4 +753,19 @@ fn uninstall_restores_native_boot_order_before_deleting_deckboot_and_aborts_if_b
         *core.platform().service.last_keep_snapshots.lock().unwrap(),
         Some(true)
     );
+}
+
+#[test]
+fn rejects_efi_images_without_a_backed_executable_entry() {
+    let good = minimal_valid_uefi_pe(b"deckboot");
+    for (offset, len) in [(0x86, 2), (0x98 + 16, 4), (0x108 + 36, 4)] {
+        let mut img = good.clone();
+        img[offset..offset + len].fill(0);
+        assert!(
+            deckboot_helper::validate_uefi_pe32_plus(&img).is_err(),
+            "offset {offset}"
+        );
+    }
+    assert!(deckboot_helper::validate_uefi_pe32_plus(&good[..good.len() - 1]).is_err());
+    deckboot_helper::validate_uefi_pe32_plus(&good).unwrap();
 }

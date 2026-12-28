@@ -607,7 +607,7 @@ fn windows_cli_parser_covers_all_whitelisted_subcommands_and_rejects_unknown_fla
 fn minimal_valid_uefi_pe(tag: &[u8]) -> Vec<u8> {
     let pe_offset: usize = 0x80;
     let opt_hdr_offset = pe_offset + 24;
-    let total_len = (opt_hdr_offset + 0x70 + tag.len()).max(512);
+    let total_len = (0x200 + tag.len()).max(1024);
     let mut buf = vec![0u8; total_len];
     buf[0..2].copy_from_slice(b"MZ");
     buf[0x3C..0x40].copy_from_slice(&(pe_offset as u32).to_le_bytes());
@@ -616,7 +616,18 @@ fn minimal_valid_uefi_pe(tag: &[u8]) -> Vec<u8> {
     buf[pe_offset + 20..pe_offset + 22].copy_from_slice(&0x0070u16.to_le_bytes());
     buf[opt_hdr_offset..opt_hdr_offset + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
     buf[opt_hdr_offset + 68..opt_hdr_offset + 70].copy_from_slice(&10u16.to_le_bytes());
-    buf[opt_hdr_offset + 0x70..opt_hdr_offset + 0x70 + tag.len()].copy_from_slice(tag);
+    buf[pe_offset + 6] = 1;
+    buf[pe_offset + 22] = 2;
+    buf[opt_hdr_offset + 16..opt_hdr_offset + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[opt_hdr_offset + 56..opt_hdr_offset + 60].copy_from_slice(&0x2000u32.to_le_bytes());
+    buf[opt_hdr_offset + 60..opt_hdr_offset + 64].copy_from_slice(&0x200u32.to_le_bytes());
+    let section = opt_hdr_offset + 0x70;
+    buf[section..section + 5].copy_from_slice(b".text");
+    buf[section + 12..section + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[section + 16..section + 20].copy_from_slice(&512u32.to_le_bytes());
+    buf[section + 20..section + 24].copy_from_slice(&512u32.to_le_bytes());
+    buf[section + 36..section + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+    buf[0x200..0x200 + tag.len()].copy_from_slice(tag);
     buf
 }
 

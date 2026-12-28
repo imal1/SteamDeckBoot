@@ -3,6 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+# Feature-specific smoke binaries must never replace the production EFI.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/smoke-${0##*/}"
 
 usage() {
   cat <<'EOF'
@@ -183,8 +185,8 @@ cargo build \
   --features smoke-chainload-target \
   "${PROFILE_FLAGS[@]}"
 
-DECKBOOT_EFI="${REPO_ROOT}/target/x86_64-unknown-uefi/${PROFILE}/deckboot.efi"
-TARGET_EFI="${REPO_ROOT}/target/x86_64-unknown-uefi/${PROFILE}/smoke-chainload-target.efi"
+DECKBOOT_EFI="${CARGO_TARGET_DIR}/x86_64-unknown-uefi/${PROFILE}/deckboot.efi"
+TARGET_EFI="${CARGO_TARGET_DIR}/x86_64-unknown-uefi/${PROFILE}/smoke-chainload-target.efi"
 
 if [ ! -r "$DECKBOOT_EFI" ] || [ ! -r "$TARGET_EFI" ]; then
   echo "smoke-loop-guard: missing built EFI binaries" >&2

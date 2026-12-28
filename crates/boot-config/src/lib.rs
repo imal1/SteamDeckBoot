@@ -5,6 +5,7 @@ extern crate alloc;
 pub mod boot_option;
 pub mod config;
 pub mod handoff;
+pub mod pe;
 pub mod state;
 
 use alloc::format;

@@ -66,12 +66,18 @@ cargo test
 cargo test -p deckboot-efi --lib --tests
 cargo test -p uefi-probe --lib --tests
 cargo test -p boot-render --all-features --tests
-"${SCRIPT_DIR}/smoke-helper-varlink.sh"
 
 if command -v rustup >/dev/null 2>&1 && rustup target list --installed | grep -qx "x86_64-pc-windows-gnu"; then
   echo "==> [2b/4] Cross-checking and linting Windows (x86_64-pc-windows-gnu) helper crates"
   cargo check --target x86_64-pc-windows-gnu -p boot-config -p deckboot-helper --all-targets
   cargo clippy --target x86_64-pc-windows-gnu -p boot-config -p deckboot-helper --all-targets -- -D warnings
+  if command -v "${CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER:-x86_64-w64-mingw32-gcc}" >/dev/null &&
+      command -v x86_64-w64-mingw32-dlltool >/dev/null; then
+    cargo build --target x86_64-pc-windows-gnu -p deckboot-helper
+    cargo test --target x86_64-pc-windows-gnu -p boot-config -p deckboot-helper --no-run
+  else
+    echo "==> Windows linker or dlltool unavailable, skipping cross-link"
+  fi
 else
   echo "==> [2b/4] Skipping Windows cross-check (target x86_64-pc-windows-gnu not installed)"
 fi
@@ -87,6 +93,7 @@ cargo clippy --target x86_64-unknown-uefi -p deckboot-efi --features smoke-chain
 cargo clippy --target x86_64-unknown-uefi -p deckboot-efi --features "bench-tiny-skia smoke-shutdown" -- -D warnings
 cargo clippy --target x86_64-unknown-uefi -p uefi-probe --features smoke-shutdown -- -D warnings
 cargo build --target x86_64-unknown-uefi "${UEFI_CRATES[@]}"
+"${SCRIPT_DIR}/smoke-helper-varlink.sh"
 
 if [ "$SKIP_QEMU" = "1" ]; then
   echo "==> [4/4] Skipping QEMU/OVMF smoke tests (--skip-qemu)"

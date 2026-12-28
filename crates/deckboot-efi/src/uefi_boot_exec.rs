@@ -347,13 +347,13 @@ pub fn run_smoke_chainload(version: &str) -> ! {
     let report = discover_uefi_targets(ScanMode::Deep);
     uefi::println!("[SMOKE_TARGETS] count={} mode=deep", report.targets.len());
 
-    // Scenario A: Internal ESP contains \EFI\Linux\test-target.efi ->
+    // Scenario A: Internal ESP contains \EFI\Test\grubx64.efi ->
     // verify ephemeral single-slot reuse+cleanup, synchronous chainload error recovery,
     // and live Chainload Path with volatile handoff inspection inside test-target.efi.
     if let Some(chainload_target) = report
         .targets
         .iter()
-        .find(|t| t.canonical_path_key == "\\EFI\\LINUX\\TEST-TARGET.EFI")
+        .find(|t| t.canonical_path_key == "\\EFI\\TEST\\GRUBX64.EFI")
     {
         // 1. Ephemeral slot allocation, single-slot reuse, and startup cleanup cycle
         let mut fake_ext_a = chainload_target.clone();
@@ -419,7 +419,7 @@ pub fn run_smoke_chainload(version: &str) -> ! {
             }
         }
 
-        // 3. Live Chainload Path into \EFI\Linux\test-target.efi
+        // 3. Live Chainload Path into \EFI\Test\grubx64.efi
         uefi::println!(
             "[SMOKE_CHAINLOAD_LAUNCH] target={} path={}",
             chainload_target.id,

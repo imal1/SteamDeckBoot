@@ -4,7 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::device_path::{MediaKind, classify_media_kind, format_uefi_guid, inspect_device_path};
-use super::pe::{MAX_OSREL_BYTES, PeError, PeHeaderInfo, parse_os_release, validate_efi_pe_header};
+use super::pe::{MAX_OSREL_BYTES, PeError, PeHeaderInfo, parse_os_release, validate_prefix};
 use super::{
     BootTarget, DiscoveryBackend, DiscoveryOptions, DiscoveryReport, DiscoveryWarning,
     DiscoveryWarningKind, FsDirEntry, FsError, PartitionIdentity, PartitionMetadata,
@@ -76,10 +76,14 @@ pub fn discover_targets<B: DiscoveryBackend>(
 
     // Pre-pass: identify physical disks that carry a GPT `esp` (EFI System Partition) so
     // sibling non-ESP `efi-*` slot partitions can be recognized reliably.
+    let mut hosts = BTreeSet::new();
     let mut disks_with_esp: BTreeSet<Vec<u8>> = BTreeSet::new();
     for vol in &volumes {
         let meta = vol.metadata();
         let dp_facts = inspect_device_path(&meta.device_path_bytes);
+        if meta.is_internal_esp() {
+            hosts.insert(meta.device_path_bytes.clone());
+        }
         if meta.partition_type == PartitionTypeKind::EfiSystem && !dp_facts.disk_prefix.is_empty() {
             disks_with_esp.insert(dp_facts.disk_prefix);
         }
@@ -99,10 +103,17 @@ pub fn discover_targets<B: DiscoveryBackend>(
         let has_sibling_esp =
             !dp_facts.disk_prefix.is_empty() && disks_with_esp.contains(&dp_facts.disk_prefix);
 
+        let is_host =
+            hosts.len() == 1 && meta.is_internal_esp() && hosts.contains(&meta.device_path_bytes);
         // Layer 1 & Layer 2 SteamOS A/B Slot EFI exclusion (ADR-0002).
-        if let Some(reason) =
-            detect_steamos_ab_slot(&mut vol, &meta, &partition, has_sibling_esp, &mut warnings)
-        {
+        if let Some(reason) = detect_steamos_ab_slot(
+            &mut vol,
+            &meta,
+            &partition,
+            has_sibling_esp,
+            is_host,
+            &mut warnings,
+        ) {
             volumes_excluded_ab_slot += 1;
             warnings.push(DiscoveryWarning {
                 volume_key: partition.volume_key.clone(),
@@ -117,6 +128,7 @@ pub fn discover_targets<B: DiscoveryBackend>(
             &mut vol,
             &partition,
             media,
+            is_host,
             self_key.as_ref(),
             &mut seen_ids,
             &mut targets,
@@ -219,6 +231,7 @@ fn detect_steamos_ab_slot<V: VolumeReader>(
     meta: &PartitionMetadata,
     partition: &PartitionIdentity,
     has_sibling_esp: bool,
+    is_host: bool,
     warnings: &mut Vec<DiscoveryWarning>,
 ) -> Option<&'static str> {
     // Layer 1: Explicit SteamOS A/B Slot GPT PARTLABEL (`efi-A` / `efi-B`, case-insensitive).
@@ -232,15 +245,21 @@ fn detect_steamos_ab_slot<V: VolumeReader>(
         }
     }
 
-    // Layer 2: SteamOS internal A/B slot filesystem markers (`\SteamOS\bootconf` / `\SteamOS\partsets`)
-    // on any partition that does NOT host Stage-1 `\EFI\steamos\steamcl.efi`.
-    let has_bootconf = check_path_exists(vol, "\\SteamOS\\bootconf", partition, warnings);
-    let has_partsets = check_path_exists(vol, "\\SteamOS\\partsets", partition, warnings);
-    if has_bootconf || has_partsets {
-        let has_stage1_steamcl =
-            check_path_exists(vol, "\\EFI\\steamos\\steamcl.efi", partition, warnings);
-        if !has_stage1_steamcl {
-            return Some("excluded SteamOS A/B Slot EFI by internal SteamOS slot markers");
+    // The genuine Host ESP also carries SteamOS/partsets. A stray steamcl.efi
+    // on another partition cannot override slot markers or a failed stat.
+    for path in [r"\SteamOS\bootconf", r"\SteamOS\partsets"] {
+        match check_path_exists(vol, path, partition, warnings) {
+            None => return Some("could not rule out SteamOS A/B slot"),
+            Some(true)
+                if !(is_host
+                    && meta
+                        .part_label
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("esp"))) =>
+            {
+                return Some("excluded SteamOS A/B Slot EFI by internal SteamOS slot markers");
+            }
+            _ => {}
         }
     }
 
@@ -252,10 +271,10 @@ fn check_path_exists<V: VolumeReader>(
     path: &str,
     partition: &PartitionIdentity,
     warnings: &mut Vec<DiscoveryWarning>,
-) -> bool {
+) -> Option<bool> {
     match vol.path_exists(path) {
-        Ok(exists) => exists,
-        Err(FsError::NotFound) => false,
+        Ok(exists) => Some(exists),
+        Err(FsError::NotFound) => Some(false),
         Err(FsError::Io(msg)) => {
             warnings.push(DiscoveryWarning {
                 volume_key: partition.volume_key.clone(),
@@ -263,15 +282,17 @@ fn check_path_exists<V: VolumeReader>(
                 kind: DiscoveryWarningKind::FileReadFailed,
                 message: String::from(msg),
             });
-            false
+            None
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_volume<V: VolumeReader>(
     vol: &mut V,
     partition: &PartitionIdentity,
     media: MediaKind,
+    is_host: bool,
     self_key: Option<&(Option<String>, String)>,
     seen_ids: &mut BTreeSet<String>,
     targets: &mut Vec<BootTarget>,
@@ -314,7 +335,6 @@ fn scan_volume<V: VolumeReader>(
     };
 
     let mut fallback_dir_name: Option<String> = None;
-    let mut primary_found_on_volume = false;
 
     for entry in efi_entries.iter().filter(|e| e.is_dir) {
         let lower = entry.name.to_ascii_lowercase();
@@ -333,8 +353,11 @@ fn scan_volume<V: VolumeReader>(
                 fallback_dir_name = Some(entry.name.clone());
             }
             "steamos" => {
+                if !is_host {
+                    continue;
+                }
                 // Layer 3: Under `\EFI\steamos\`, ONLY Stage-1 `steamcl.efi` is ever exposed.
-                if scan_steamos_dir(
+                scan_steamos_dir(
                     vol,
                     &vendor_path,
                     partition,
@@ -343,12 +366,10 @@ fn scan_volume<V: VolumeReader>(
                     seen_ids,
                     targets,
                     warnings,
-                ) {
-                    primary_found_on_volume = true;
-                }
+                );
             }
             "microsoft" => {
-                if scan_windows_dir(
+                scan_windows_dir(
                     vol,
                     &vendor_path,
                     partition,
@@ -357,12 +378,10 @@ fn scan_volume<V: VolumeReader>(
                     seen_ids,
                     targets,
                     warnings,
-                ) {
-                    primary_found_on_volume = true;
-                }
+                );
             }
             "linux" => {
-                if scan_uapi_uki_dir(
+                scan_uapi_uki_dir(
                     vol,
                     &vendor_path,
                     partition,
@@ -371,15 +390,13 @@ fn scan_volume<V: VolumeReader>(
                     seen_ids,
                     targets,
                     warnings,
-                ) {
-                    primary_found_on_volume = true;
-                }
+                );
             }
             "tools" | "oem" => {
                 // Firmware/OEM utility directories are not OS Stage-1 loaders.
             }
             _ => {
-                if scan_linux_vendor_dir(
+                scan_linux_vendor_dir(
                     vol,
                     &entry.name,
                     &vendor_path,
@@ -389,16 +406,12 @@ fn scan_volume<V: VolumeReader>(
                     seen_ids,
                     targets,
                     warnings,
-                ) {
-                    primary_found_on_volume = true;
-                }
+                );
             }
         }
     }
 
-    // Standard removable/fallback loader (`\EFI\BOOT\BOOTX64.EFI`): expose only when not shadowed
-    // by a primary Stage-1 loader already discovered on the same partition.
-    if !primary_found_on_volume && let Some(boot_dir) = fallback_dir_name {
+    if let Some(boot_dir) = fallback_dir_name {
         let boot_path = format!("{efi_path}\\{boot_dir}");
         scan_fallback_dir(
             vol, &boot_path, partition, media, self_key, seen_ids, targets, warnings,
@@ -430,6 +443,7 @@ fn scan_steamos_dir<V: VolumeReader>(
     try_register_target(
         vol,
         &path,
+        steamcl.file_size,
         String::from("SteamOS"),
         None,
         TargetKind::SteamOs,
@@ -477,6 +491,7 @@ fn scan_windows_dir<V: VolumeReader>(
     try_register_target(
         vol,
         &path,
+        bootmgfw.file_size,
         String::from("Windows Boot Manager"),
         None,
         TargetKind::Windows,
@@ -514,6 +529,7 @@ fn scan_uapi_uki_dir<V: VolumeReader>(
         if try_register_target(
             vol,
             &path,
+            entry.file_size,
             fallback_stem,
             None,
             TargetKind::UapiUki,
@@ -559,6 +575,7 @@ fn scan_linux_vendor_dir<V: VolumeReader>(
         if try_register_target(
             vol,
             &path,
+            entry.file_size,
             label.clone(),
             None,
             TargetKind::LinuxDistro,
@@ -597,10 +614,27 @@ fn scan_fallback_dir<V: VolumeReader>(
         return false;
     };
     let path = format!("{boot_path}\\{}", bootx64.name);
+    // Co-location is not evidence of a duplicate. Compare small images exactly,
+    // never stream a potentially huge UKI just to suppress a fallback entry.
+    if bootx64.file_size <= MAX_PE_HEADER_READ as u64 {
+        let len = bootx64.file_size as usize;
+        if let Ok(bytes) = vol.read_file_range(&path, 0, len)
+            && bytes.len() == len
+            && targets.iter().any(|t| {
+                t.partition.volume_key == partition.volume_key
+                    && vol
+                        .read_file_range(&t.file_path, 0, len + 1)
+                        .is_ok_and(|b| b == bytes)
+            })
+        {
+            return false;
+        }
+    }
     let label = format_fallback_label(partition, media);
     try_register_target(
         vol,
         &path,
+        bootx64.file_size,
         label,
         None,
         TargetKind::Fallback,
@@ -618,6 +652,7 @@ fn scan_fallback_dir<V: VolumeReader>(
 fn try_register_target<V: VolumeReader>(
     vol: &mut V,
     raw_path: &str,
+    file_size: u64,
     mut label: String,
     mut detail: Option<String>,
     kind: TargetKind,
@@ -647,7 +682,7 @@ fn try_register_target<V: VolumeReader>(
         return true;
     }
 
-    let header_info = match validate_pe_on_volume(vol, &file_path, read_osrel) {
+    let header_info = match validate_pe_on_volume(vol, &file_path, file_size) {
         Ok(info) => info,
         Err(VolumePeCheckError::Io(msg)) => {
             warnings.push(DiscoveryWarning {
@@ -669,6 +704,10 @@ fn try_register_target<V: VolumeReader>(
         }
     };
 
+    // UAPI.5 requires .linux. A PE addon or another EFI application is not a UKI.
+    if kind == TargetKind::UapiUki && !header_info.has_linux_section {
+        return false;
+    }
     if read_osrel && let Some(span) = header_info.osrel_section {
         let read_len = usize::try_from(span.length)
             .unwrap_or(MAX_OSREL_BYTES)
@@ -717,32 +756,29 @@ enum VolumePeCheckError {
 fn validate_pe_on_volume<V: VolumeReader>(
     vol: &mut V,
     file_path: &str,
-    need_section_table: bool,
+    file_size: u64,
 ) -> Result<PeHeaderInfo, VolumePeCheckError> {
-    let header_bytes = vol
-        .read_file_range(file_path, 0, INITIAL_PE_HEADER_READ)
-        .map_err(|err| match err {
-            FsError::NotFound => VolumePeCheckError::Io("file disappeared during PE check"),
-            FsError::Io(msg) => VolumePeCheckError::Io(msg),
-        })?;
-    let info = validate_efi_pe_header(&header_bytes).map_err(VolumePeCheckError::InvalidPe)?;
-
-    // If a UKI has a large section table extending past 4 KiB and `.osrel` wasn't found yet,
-    // fetch up to `MAX_PE_HEADER_READ` to locate `.osrel` safely without reading the whole kernel.
-    if need_section_table
-        && info.osrel_section.is_none()
-        && info.section_table_end > header_bytes.len()
-        && header_bytes.len() == INITIAL_PE_HEADER_READ
-    {
-        let extended_len = info.section_table_end.min(MAX_PE_HEADER_READ);
-        if let Ok(extended) = vol.read_file_range(file_path, 0, extended_len)
-            && let Ok(extended_info) = validate_efi_pe_header(&extended)
-        {
-            return Ok(extended_info);
+    let read_header = |vol: &mut V, limit: usize| {
+        let len = file_size.min(limit as u64) as usize;
+        let bytes = vol
+            .read_file_range(file_path, 0, len)
+            .map_err(|err| match err {
+                FsError::NotFound => VolumePeCheckError::Io("file disappeared during PE check"),
+                FsError::Io(msg) => VolumePeCheckError::Io(msg),
+            })?;
+        if bytes.len() != len {
+            return Err(VolumePeCheckError::Io("short PE header read"));
         }
+        validate_prefix(&bytes, file_size).map_err(VolumePeCheckError::InvalidPe)
+    };
+    match read_header(vol, INITIAL_PE_HEADER_READ) {
+        Err(VolumePeCheckError::InvalidPe(
+            PeError::InvalidPeOffset
+            | PeError::TooShort
+            | PeError::InvalidLayout(boot_config::pe::LayoutError::IncompleteHeaders),
+        )) if file_size > INITIAL_PE_HEADER_READ as u64 => read_header(vol, MAX_PE_HEADER_READ),
+        other => other,
     }
-
-    Ok(info)
 }
 
 fn is_deckboot_self_path(
@@ -786,7 +822,7 @@ fn read_dir_or_warn<V: VolumeReader>(
 }
 
 fn has_efi_extension(name: &str) -> bool {
-    name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".efi")
+    name.len() > 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".efi")
 }
 
 fn clean_efi_stem(name: &str) -> String {

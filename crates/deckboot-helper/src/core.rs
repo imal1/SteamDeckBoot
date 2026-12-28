@@ -675,9 +675,10 @@ pub fn validate_uefi_pe32_plus(bytes: &[u8]) -> Result<(), HelperError> {
         detail: "invalid PE header offset".to_string(),
     })?;
 
-    if pe_offset
-        .checked_add(24)
-        .is_none_or(|end| end > bytes.len())
+    if pe_offset < 0x40
+        || pe_offset
+            .checked_add(24)
+            .is_none_or(|end| end > bytes.len())
         || &bytes[pe_offset..pe_offset + 4] != b"PE\0\0"
     {
         return Err(HelperError::InvalidEfiImage {
@@ -723,6 +724,11 @@ pub fn validate_uefi_pe32_plus(bytes: &[u8]) -> Result<(), HelperError> {
         });
     }
 
+    boot_config::pe::check_layout(bytes, bytes.len() as u64, opt_offset, opt_size).map_err(
+        |err| HelperError::InvalidEfiImage {
+            detail: format!("invalid PE layout: {err:?}"),
+        },
+    )?;
     Ok(())
 }
 

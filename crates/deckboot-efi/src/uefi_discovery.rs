@@ -253,14 +253,13 @@ fn read_partition_metadata(handle: Handle) -> PartitionMetadata {
             meta.part_label = decode_utf16_nul_trimmed(&raw_name);
             meta.partition_start = Some(starting_lba);
             meta.partition_size = num_blocks;
-            meta.partition_type =
-                if pinfo.is_system() || part_type == GptPartitionType::EFI_SYSTEM_PARTITION {
-                    PartitionTypeKind::EfiSystem
-                } else if part_type.0 == GPT_MICROSOFT_BASIC_DATA {
-                    PartitionTypeKind::MicrosoftBasicData
-                } else {
-                    PartitionTypeKind::Other(part_type.0.to_bytes())
-                };
+            meta.partition_type = if part_type == GptPartitionType::EFI_SYSTEM_PARTITION {
+                PartitionTypeKind::EfiSystem
+            } else if part_type.0 == GPT_MICROSOFT_BASIC_DATA {
+                PartitionTypeKind::MicrosoftBasicData
+            } else {
+                PartitionTypeKind::Other(part_type.0.to_bytes())
+            };
         } else if pinfo.partition_type() == PartitionType::MBR {
             meta.partition_type = if pinfo.is_system() {
                 PartitionTypeKind::EfiSystem
