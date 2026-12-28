@@ -290,6 +290,7 @@ impl EspBackend for TestEsp {
 }
 
 struct TestService {
+    fail_after_disabling_guard: std::sync::atomic::AtomicBool,
     guard_enabled: Mutex<bool>,
     state_dir: PathBuf,
     snapshots_dir: PathBuf,
@@ -303,6 +304,7 @@ impl TestService {
         fs::create_dir_all(&snapshots_dir).unwrap();
         Self {
             guard_enabled: Mutex::new(true),
+            fail_after_disabling_guard: Default::default(),
             state_dir,
             snapshots_dir,
         }
@@ -340,6 +342,15 @@ impl ServiceBackend for TestService {
         &self,
         keep_snapshots: bool,
     ) -> Result<RemovedServiceInfo, HelperError> {
+        if self
+            .fail_after_disabling_guard
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            *self.guard_enabled.lock().unwrap() = false;
+            return Err(HelperError::ServiceIo {
+                detail: "socket disable failed".into(),
+            });
+        }
         Ok(RemovedServiceInfo {
             removed_units: vec!["deckboot-guard.service".to_string()],
             removed_helper_dir: !keep_snapshots,
@@ -2761,4 +2772,31 @@ fn bootnext_current_ephemeral_requires_matching_host_partition() {
         let result = core.run_boot_guard(false).unwrap();
         assert_eq!(result.state_bin_confirmed, expected);
     }
+}
+
+#[test]
+fn failed_service_removal_audits_the_observed_guard_state() {
+    let tmp = TempDir::new().unwrap();
+    let (core, _) = setup_healthy_installed_platform(tmp.path());
+    let service = core.platform().service();
+    service
+        .fail_after_disabling_guard
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(service.is_boot_guard_enabled().unwrap());
+    assert!(
+        core.uninstall(deckboot_helper::UninstallRequest {
+            keep_snapshots: false
+        })
+        .is_err()
+    );
+    assert!(!service.is_boot_guard_enabled().unwrap());
+    let records = core.read_audit_log(Some(1)).unwrap().records;
+    assert_eq!(records[0].outcome, AuditOutcome::Failed);
+    assert!(records[0].details.contains("socket disable failed"));
+    assert!(
+        records[0]
+            .changes
+            .iter()
+            .any(|change| change.contains("guard:enabled=false"))
+    );
 }

@@ -508,10 +508,19 @@ impl<P: HelperPlatform> HelperCore<P> {
         self.clear_expected_efi_hash()?;
         audit.record("state:remove:install_state.json".into())?;
         audit.intent("service:remove")?;
-        let removed_svc = self
-            .platform
-            .service()
-            .remove_service_and_helper(request.keep_snapshots)?;
+        let service = self.platform.service();
+        let removed_svc = match service.remove_service_and_helper(request.keep_snapshots) {
+            Ok(info) => info,
+            Err(error) => {
+                // A later cleanup step (e.g. stopping the socket) can fail after disabling the guard.
+                let observed = match service.is_boot_guard_enabled() {
+                    Ok(enabled) => enabled.to_string(),
+                    Err(err) => format!("unknown ({err})"),
+                };
+                audit.record(format!("service:guard:enabled={observed} after failed removal"))?;
+                return Err(error);
+            }
+        };
 
         let report = UninstallReport {
             restored_boot_order: restored_order,
