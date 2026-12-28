@@ -8,9 +8,12 @@ use windows::Win32::Foundation::{
     ERROR_DIR_NOT_EMPTY, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, RPC_E_CHANGED_MODE,
     VARIANT_BOOL,
 };
-use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
+use windows::Win32::Storage::FileSystem::{
+    MOVE_FILE_FLAGS, MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW,
+};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateGuid, CoCreateInstance, CoInitializeEx,
+    CoUninitialize,
 };
 use windows::Win32::System::TaskScheduler::{
     IBootTrigger, IExecAction, ILogonTrigger, ITaskFolder, ITaskService, TASK_ACTION_EXEC,
@@ -290,42 +293,88 @@ fn cleanup_helper_files(
             });
         }
     }
-    let mut deferred = false;
-    if let Err(err) = remove_helper(helper_exe)
-        && err.kind() != std::io::ErrorKind::NotFound
-    {
-        schedule(helper_exe)?;
-        deferred = true;
-    }
-    if preserve {
-        return Ok((false, true, deferred));
-    }
-    match fs::remove_dir(base_dir) {
-        Ok(()) => Ok((true, false, deferred)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((false, false, deferred)),
-        Err(e) => {
-            // MoveFileExW removes a directory at restart only if its children are gone.
-            // Queue the directory last and never report unscheduled leftovers as removed.
-            for entry in fs::read_dir(base_dir).map_err(inspect_error)? {
-                let path = entry.map_err(inspect_error)?.path();
-                if !deferred || path != helper_exe {
-                    return Err(HelperError::ServiceIo {
-                        detail: format!(
-                            "unscheduled leftover '{}' after cleanup: {e}",
-                            path.display()
-                        ),
-                    });
+    let locked =
+        remove_helper(helper_exe).is_err_and(|err| err.kind() != std::io::ErrorKind::NotFound);
+    if !preserve {
+        if !locked {
+            match fs::remove_dir(base_dir) {
+                Ok(()) => return Ok((true, false, false)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok((false, false, false));
                 }
+                Err(_) => {}
             }
-            schedule(base_dir).map_err(|err| HelperError::ServiceIo {
-                detail: format!(
-                    "directory '{}' remains, helper pending reboot={deferred}: {err}",
-                    base_dir.display()
-                ),
-            })?;
-            Ok((false, false, true))
+        }
+        // A directory scheduled for reboot deletion must have no unscheduled children.
+        for entry in fs::read_dir(base_dir).map_err(inspect_error)? {
+            let path = entry.map_err(inspect_error)?.path();
+            if !locked || path != helper_exe {
+                return Err(HelperError::ServiceIo {
+                    detail: format!("unscheduled leftover '{}' after cleanup", path.display()),
+                });
+            }
         }
     }
+
+    // Windows replays the queue by path. Never queue a name a later installation can reuse.
+    let mut pending_file = locked.then(|| isolate_for_reboot(helper_exe)).transpose()?;
+    let pending_dir = if preserve {
+        None
+    } else {
+        let retired = isolate_for_reboot(base_dir).map_err(|err| HelperError::ServiceIo {
+            detail: format!("{err}, remaining helper: {pending_file:?}"),
+        })?;
+        if let Some(path) = &mut pending_file {
+            *path = retired.join(path.file_name().ok_or_else(|| HelperError::ServiceIo {
+                detail: format!("missing pending helper name under '{}'", retired.display()),
+            })?);
+        }
+        Some(retired)
+    };
+    if let Some(path) = &pending_file {
+        schedule(path)?;
+    }
+    if let Some(dir) = pending_dir {
+        schedule(&dir).map_err(|err| HelperError::ServiceIo {
+            detail: format!(
+                "directory '{}' remains, helper pending reboot={locked}: {err}",
+                dir.display()
+            ),
+        })?;
+    }
+    Ok((false, preserve, locked || !preserve))
+}
+
+fn isolate_for_reboot(path: &Path) -> Result<PathBuf, HelperError> {
+    // SAFETY: CoCreateGuid has no preconditions. This move stays on the same protected volume.
+    let id = unsafe { CoCreateGuid() }.map_err(|e| HelperError::ServiceIo {
+        detail: format!(
+            "cannot allocate a pending name for '{}': {e}",
+            path.display()
+        ),
+    })?;
+    let retired = path.with_file_name(format!(".deckboot-uninstall-{id:?}"));
+    move_exclusive(path, &retired)?;
+    Ok(retired)
+}
+
+fn move_exclusive(path: &Path, retired: &Path) -> Result<(), HelperError> {
+    let from = to_wide_nul(&path.to_string_lossy())?;
+    let to = to_wide_nul(&retired.to_string_lossy())?;
+    // SAFETY: Both names live through the call. No replacement or cross-volume copy is permitted.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(from.as_ptr()),
+            PCWSTR(to.as_ptr()),
+            MOVE_FILE_FLAGS(0),
+        )
+    }
+    .map_err(|e| HelperError::ServiceIo {
+        detail: format!(
+            "cannot isolate '{}' for reboot cleanup: {e}",
+            path.display()
+        ),
+    })
 }
 
 fn schedule_delete_on_reboot(path: &Path) -> Result<(), HelperError> {
@@ -717,6 +766,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reboot_cleanup_never_overwrites_an_occupied_temporary_name() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let helper = tmp.path().join("deckboot-helper.exe");
+        let other = tmp.path().join("occupied");
+        fs::write(&helper, b"helper").unwrap();
+        fs::write(&other, b"foreign").unwrap();
+        assert!(move_exclusive(&helper, &other).is_err());
+        assert_eq!(fs::read(helper).unwrap(), b"helper");
+        assert_eq!(fs::read(other).unwrap(), b"foreign");
+    }
+
+    #[test]
+    fn delayed_cleanup_never_removes_a_reinstalled_helper() {
+        for keep_snapshots in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let paths = resolve_program_data_paths(tmp.path().to_str().unwrap()).unwrap();
+            fs::create_dir_all(&paths.snapshots_dir).unwrap();
+            fs::write(&paths.helper_exe, b"old").unwrap();
+            let mut scheduled = Vec::new();
+            let report = cleanup_helper_files(
+                &paths,
+                keep_snapshots,
+                |_| Err(std::io::ErrorKind::PermissionDenied.into()),
+                |path| {
+                    scheduled.push(path.to_owned());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(report, (false, keep_snapshots, true));
+            fs::create_dir_all(&paths.base_dir).unwrap();
+            fs::write(&paths.helper_exe, b"new").unwrap();
+            for path in &scheduled {
+                if path.is_file() {
+                    fs::remove_file(path).unwrap();
+                } else {
+                    let _ = fs::remove_dir(path);
+                }
+            }
+            assert_eq!(fs::read(&paths.helper_exe).unwrap(), b"new");
+            assert!(!scheduled.iter().any(|path| path.exists()));
+            assert!(!scheduled.contains(&PathBuf::from(&paths.base_dir)));
+            assert!(!scheduled.contains(&PathBuf::from(&paths.helper_exe)));
+        }
+    }
+
+    #[test]
     fn cleanup_reports_delayed_files_and_directory_scheduling_failures() {
         for fault in ["none", "exe", "dir", "leftover", "preserve", "immediate"] {
             let tmp = tempfile::TempDir::new().unwrap();
@@ -741,9 +837,7 @@ mod tests {
                 },
                 |path| {
                     scheduled.push(path.to_path_buf());
-                    if (fault == "exe" && path == Path::new(&paths.helper_exe))
-                        || (fault == "dir" && path == Path::new(&paths.base_dir))
-                    {
+                    if (fault == "exe" && path.is_file()) || (fault == "dir" && path.is_dir()) {
                         return Err(HelperError::ServiceIo {
                             detail: format!("cannot queue '{}'", path.display()),
                         });
@@ -752,12 +846,20 @@ mod tests {
                 },
             );
             match fault {
-                "exe" => assert!(result.unwrap_err().to_string().contains(&paths.helper_exe)),
-                "dir" => assert!(result.unwrap_err().to_string().contains(&paths.base_dir)),
+                "exe" | "dir" => {
+                    let leftover = scheduled.last().unwrap();
+                    assert!(leftover.exists());
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains(leftover.to_str().unwrap())
+                    );
+                }
                 "leftover" => {
                     assert!(result.unwrap_err().to_string().contains("unexpected"));
                     assert!(extra.exists());
-                    assert_eq!(scheduled.len(), 1);
+                    assert!(scheduled.is_empty());
                 }
                 "preserve" => {
                     assert_eq!(result.unwrap(), (false, true, true));
@@ -771,13 +873,10 @@ mod tests {
                 }
                 _ => {
                     assert_eq!(result.unwrap(), (false, false, true));
-                    assert_eq!(
-                        scheduled,
-                        [
-                            PathBuf::from(&paths.helper_exe),
-                            PathBuf::from(&paths.base_dir)
-                        ]
-                    );
+                    assert_eq!(scheduled.len(), 2);
+                    assert_eq!(fs::read(&scheduled[0]).unwrap(), b"test");
+                    assert_eq!(scheduled[0].parent(), Some(scheduled[1].as_path()));
+                    assert_ne!(scheduled[1], PathBuf::from(&paths.base_dir));
                 }
             }
         }
