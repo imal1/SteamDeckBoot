@@ -1,0 +1,17 @@
+[Unit]
+Description=DeckBoot Boot Guard (Optional Entry Self-Heal)
+Documentation=https://github.com/imal1/SteamDeckBoot
+After=local-fs.target esp.mount
+
+[Service]
+Type=oneshot
+ExecStart=/opt/deckboot/deckboot-helper boot-guard
+User=root
+Group=root
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectHome=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

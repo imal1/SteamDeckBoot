@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[lib]
+name = "deckboot_efi"
+path = "src/lib.rs"
+
 [[bin]]
 name = "deckboot"
 path = "src/main.rs"
@@ -18,16 +22,31 @@ required-features = ["render-bench"]
 test = false
 bench = false
 
+[[bin]]
+name = "smoke-chainload-target"
+path = "src/bin/smoke_chainload_target.rs"
+required-features = ["smoke-chainload-target"]
+test = false
+bench = false
+
 [features]
-default = []
+default = ["gui-tiny-skia"]
+gui-tiny-skia = ["boot-render/backend-tiny-skia"]
 smoke-shutdown = []
-render-bench = ["dep:boot-render"]
+smoke-discovery = ["smoke-shutdown"]
+smoke-menu = ["smoke-shutdown"]
+smoke-loop-guard = ["smoke-shutdown"]
+smoke-chainload = ["smoke-shutdown"]
+smoke-chainload-target = []
+render-bench = []
 bench-tiny-skia = ["render-bench", "boot-render/backend-tiny-skia"]
 bench-vello-cpu = ["render-bench", "boot-render/backend-vello-cpu"]
 
 [dependencies]
 boot-config.workspace = true
-boot-render = { workspace = true, default-features = false, optional = true }
+boot-render = { workspace = true, default-features = false }
+
+[target.'cfg(target_os = "uefi")'.dependencies]
 uefi.workspace = true
 
 [lints]
