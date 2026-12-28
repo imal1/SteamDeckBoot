@@ -2,18 +2,35 @@
 
 extern crate alloc;
 
+pub mod ascii_fallback;
 #[cfg(feature = "backend-tiny-skia")]
 mod backend_tiny_skia;
 #[cfg(feature = "backend-vello-cpu")]
 mod backend_vello_cpu;
+pub mod font;
+pub mod menu_render;
 #[cfg(any(feature = "backend-tiny-skia", feature = "backend-vello-cpu"))]
 mod painter;
+pub mod rotation;
 mod scene;
 mod sha256;
 
 use alloc::vec;
 use alloc::vec::Vec;
 
+pub use ascii_fallback::{
+    AsciiEmergencyEntry, AsciiEmergencyMenu, render_ascii_emergency_screen,
+    render_ascii_emergency_surface, render_ascii_emergency_text,
+};
+pub use menu_render::{
+    BannerLevel, DEFAULT_ACTION_BAR, MenuBanner, MenuEntryView, MenuTheme, MenuView, card_hit_index,
+};
+#[cfg(feature = "backend-tiny-skia")]
+pub use menu_render::{render_graphical_menu, render_graphical_menu_for_physical};
+pub use rotation::{
+    GENERIC_PORTRAIT_DEFAULT_ROTATION, PanelRotation, STEAM_DECK_LCD_DEFAULT_ROTATION,
+    STEAM_DECK_OLED_DEFAULT_ROTATION, detect_panel_rotation, rotate_surface,
+};
 pub use scene::{
     BootMenuScene, BootTargetItem, BootTargetKind, DEFAULT_HEIGHT, DEFAULT_WIDTH, DirtyRect,
 };

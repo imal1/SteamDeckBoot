@@ -589,6 +589,7 @@ version = "0.1.0"
 name = "boot-render"
 version = "0.1.0"
 dependencies = [
+ "boot-config",
  "tiny-skia",
  "vello_cpu",
 ]

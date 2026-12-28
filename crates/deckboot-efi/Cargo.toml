@@ -30,18 +30,20 @@ test = false
 bench = false
 
 [features]
-default = []
+default = ["gui-tiny-skia"]
+gui-tiny-skia = ["boot-render/backend-tiny-skia"]
 smoke-shutdown = []
 smoke-discovery = ["smoke-shutdown"]
+smoke-menu = ["smoke-shutdown"]
 smoke-chainload = ["smoke-shutdown"]
 smoke-chainload-target = []
-render-bench = ["dep:boot-render"]
+render-bench = []
 bench-tiny-skia = ["render-bench", "boot-render/backend-tiny-skia"]
 bench-vello-cpu = ["render-bench", "boot-render/backend-vello-cpu"]
 
 [dependencies]
 boot-config.workspace = true
-boot-render = { workspace = true, default-features = false, optional = true }
+boot-render = { workspace = true, default-features = false }
 
 [target.'cfg(target_os = "uefi")'.dependencies]
 uefi.workspace = true
