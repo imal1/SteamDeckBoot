@@ -325,6 +325,22 @@ impl ServiceBackend for SteamOsServiceBackend {
             snapshots_preserved,
         })
     }
+
+    fn state_dir(&self) -> Option<PathBuf> {
+        Some(self.opt_dir.join("state"))
+    }
+
+    fn audit_dir(&self) -> Option<PathBuf> {
+        if self.manage_live_systemd {
+            Some(PathBuf::from("/var/log/deckboot"))
+        } else {
+            Some(self.opt_dir.with_file_name("deckboot-audit"))
+        }
+    }
+
+    fn snapshots_dir(&self) -> Option<PathBuf> {
+        Some(self.opt_dir.join("snapshots"))
+    }
 }
 
 fn write_unit_file(path: &Path, content: &str) -> Result<(), HelperError> {

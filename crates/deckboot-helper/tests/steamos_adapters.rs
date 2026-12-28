@@ -221,9 +221,18 @@ fn steamos_sandbox_end_to_end_zero_overwrite_permissions_and_keep_snapshots() {
         .install(InstallRequest {
             efi_source_path: staged_efi.to_string_lossy().into_owned(),
             enable_boot_guard: true,
-            initial_config_toml: Some("version = 1\ntimeout_secs = 4\n".to_string()),
+            initial_config_toml: Some("schema_version = 1\ntimeout_secs = 4\n".to_string()),
         })
         .unwrap();
+
+    let config = boot_config::BootConfig::from_toml_bytes(
+        &fs::read(esp_root.join("EFI/deckboot/deckboot.toml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        config.boot_guard_targets,
+        [r"e612f95e-1111-4222-8333-444455556666:\EFI\STEAMOS\STEAMCL.EFI"]
+    );
 
     // Verify deckboot.efi exists and matches hash, with zero temp debris
     let installed_efi = esp_root.join("EFI/deckboot").join(DECKBOOT_EFI_FILENAME);

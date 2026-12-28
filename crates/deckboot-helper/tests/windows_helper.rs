@@ -528,6 +528,80 @@ fn windows_cli_parser_covers_all_whitelisted_subcommands_and_rejects_unknown_fla
     assert!(parse_windows_cli_args(&args(&["set-boot-guard"])).is_err());
     assert!(parse_windows_cli_args(&args(&["set-boot-guard", "--enable", "--disable"])).is_err());
     assert!(parse_windows_cli_args(&args(&["write-config"])).is_err());
+
+    // #11 Boot Guard, Diagnostics, Repair, Snapshot & Audit Log subcommands
+    assert_eq!(
+        parse_windows_cli_args(&args(&["boot-guard"])).unwrap(),
+        WindowsCliAction::Run {
+            command: WindowsCliCommand::BootGuard { force: false },
+            elevate_if_needed: false,
+        }
+    );
+    assert_eq!(
+        parse_windows_cli_args(&args(&["boot-guard", "--force", "--elevate"])).unwrap(),
+        WindowsCliAction::Run {
+            command: WindowsCliCommand::BootGuard { force: true },
+            elevate_if_needed: true,
+        }
+    );
+    assert_eq!(
+        parse_windows_cli_args(&args(&["diagnose"])).unwrap(),
+        WindowsCliAction::Run {
+            command: WindowsCliCommand::Diagnose,
+            elevate_if_needed: false,
+        }
+    );
+    assert_eq!(
+        parse_windows_cli_args(&args(&["repair-steamos", "--confirm", "--elevate"])).unwrap(),
+        WindowsCliAction::Run {
+            command: WindowsCliCommand::RepairSteamOs { confirmed: true },
+            elevate_if_needed: true,
+        }
+    );
+    assert_eq!(
+        parse_windows_cli_args(&args(&["snapshot", "create", "--reason", "before update"]))
+            .unwrap(),
+        WindowsCliAction::Run {
+            command: WindowsCliCommand::SnapshotCreate {
+                reason: Some("before update".to_string()),
+            },
+            elevate_if_needed: false,
+        }
+    );
+    assert_eq!(
+        parse_windows_cli_args(&args(&["snapshot", "list"])).unwrap(),
+        WindowsCliAction::Run {
+            command: WindowsCliCommand::SnapshotList,
+            elevate_if_needed: false,
+        }
+    );
+    assert_eq!(
+        parse_windows_cli_args(&args(&[
+            "snapshot",
+            "rollback",
+            "--id",
+            "snap-123",
+            "--confirm",
+            "--elevate",
+        ]))
+        .unwrap(),
+        WindowsCliAction::Run {
+            command: WindowsCliCommand::SnapshotRollback {
+                snapshot_id: "snap-123".to_string(),
+                confirmed: true,
+            },
+            elevate_if_needed: true,
+        }
+    );
+    assert_eq!(
+        parse_windows_cli_args(&args(&["audit-log", "--limit", "25"])).unwrap(),
+        WindowsCliAction::Run {
+            command: WindowsCliCommand::ReadAuditLog { limit: Some(25) },
+            elevate_if_needed: false,
+        }
+    );
+    assert!(parse_windows_cli_args(&args(&["snapshot"])).is_err());
+    assert!(parse_windows_cli_args(&args(&["snapshot", "rollback"])).is_err());
 }
 
 fn minimal_valid_uefi_pe(tag: &[u8]) -> Vec<u8> {
@@ -773,6 +847,15 @@ impl MockWindowsService {
 }
 
 impl ServiceBackend for MockWindowsService {
+    fn state_dir(&self) -> Option<PathBuf> {
+        Some(self.base_dir.join("state"))
+    }
+    fn audit_dir(&self) -> Option<PathBuf> {
+        Some(self.base_dir.with_file_name("DeckBootAudit"))
+    }
+    fn snapshots_dir(&self) -> Option<PathBuf> {
+        Some(self.base_dir.join("snapshots"))
+    }
     fn deploy_helper_and_units(
         &self,
         enable_boot_guard: bool,
@@ -866,9 +949,15 @@ impl HostProbe for MockWindowsProbe {
     fn probe_esp_candidates(&self) -> Result<Vec<HostEspCandidate>, HelperError> {
         // Run real Windows volume filtering logic, then map the validated volume onto our TempDir ESP
         let raw = self.raw_volumes.lock().unwrap().clone();
-        let mut selected = select_windows_esp_candidates(&raw);
+        let mut selected = deckboot_helper::windows_logic::windows_probe_candidates(&raw);
         for cand in &mut selected {
-            cand.mount_path = self.esp_mount.to_string_lossy().into_owned();
+            let mount = if cand.part_label.as_deref() == Some("efi-A") {
+                assert!(!cand.writable);
+                self.esp_mount.join("efi-A")
+            } else {
+                self.esp_mount.clone()
+            };
+            cand.mount_path = mount.to_string_lossy().into_owned();
         }
         Ok(selected)
     }
@@ -889,6 +978,8 @@ struct MockWindowsPlatform {
 }
 
 impl HelperPlatform for MockWindowsPlatform {
+    const GUARD_LOADER_PATH: Option<&'static str> =
+        Some(deckboot_helper::windows_logic::WINDOWS_LOADER_UEFI_PATH);
     type Firmware = MockWindowsFirmware;
     type Esp = FsEspBackend;
     type Service = MockWindowsService;
@@ -1110,13 +1201,22 @@ fn windows_helper_full_lifecycle_zero_overwrite_boot_guard_toggle_and_safe_resto
         .install(InstallRequest {
             efi_source_path: staged_efi.to_string_lossy().into_owned(),
             enable_boot_guard: true,
-            initial_config_toml: Some("version = 1\ntimeout_secs = 5\n".to_string()),
+            initial_config_toml: Some("schema_version = 1\ntimeout_secs = 5\n".to_string()),
         })
         .unwrap();
     assert_eq!(installed.deckboot_boot_num, 0x0002);
     assert_eq!(installed.boot_order, vec![0x0002, 0x0000, 0x0001, 0x2001]);
     assert!(installed.boot_guard_enabled);
     assert_eq!(installed.deployed_units, vec![WINDOWS_TASK_FULL_PATH]);
+
+    let config = boot_config::BootConfig::from_toml_bytes(
+        &fs::read(esp_root.join("EFI/deckboot/deckboot.toml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        config.boot_guard_targets,
+        [r"e612f95e-1111-4222-8333-444455556666:\EFI\MICROSOFT\BOOT\BOOTMGFW.EFI"]
+    );
 
     // Verify scheduled task spec registered as battery-safe SYSTEM task
     let task_spec = core
@@ -1405,5 +1505,73 @@ fn windows_helper_uninstall_refuses_when_no_valid_native_os_entry_exists() {
             .lock()
             .unwrap()
             .is_some()
+    );
+}
+
+#[test]
+fn windows_probe_keeps_ab_slots_visible_only_to_readonly_diagnostics() {
+    let tmp = TempDir::new().unwrap();
+    let (platform, esp_root, staged) = setup_dual_boot_windows_env(&tmp);
+    let core = HelperCore::new(platform);
+    core.install(InstallRequest {
+        efi_source_path: staged.display().to_string(),
+        enable_boot_guard: true,
+        initial_config_toml: None,
+    })
+    .unwrap();
+    let misplaced = esp_root.join("efi-A/EFI/deckboot");
+    fs::create_dir_all(&misplaced).unwrap();
+    fs::write(misplaced.join("deckboot.efi"), b"misinstalled").unwrap();
+    let diag = core.run_diagnostics().unwrap();
+    assert!(diag.has_code(deckboot_helper::DiagnosticCode::MisinstalledOnAbSlotEfi));
+    assert!(core.run_boot_guard(false).unwrap().blocked);
+    assert_eq!(
+        fs::read(misplaced.join("deckboot.efi")).unwrap(),
+        b"misinstalled"
+    );
+}
+
+#[test]
+fn windows_guard_confirms_a_bootnext_target_only_when_bootcurrent_is_windows() {
+    let tmp = TempDir::new().unwrap();
+    let (platform, esp_root, staged) = setup_dual_boot_windows_env(&tmp);
+    let core = HelperCore::new(platform);
+    core.install(InstallRequest {
+        efi_source_path: staged.display().to_string(),
+        enable_boot_guard: true,
+        initial_config_toml: None,
+    })
+    .unwrap();
+    let fw = core.platform().firmware();
+    for name in [
+        boot_config::handoff::DECKBOOT_VAR_TARGET_ID,
+        boot_config::handoff::DECKBOOT_VAR_VERSION,
+        boot_config::handoff::DECKBOOT_VAR_SOURCE,
+    ] {
+        fw.delete_var(boot_config::handoff::DECKBOOT_HANDOFF_VENDOR_GUID_STR, name)
+            .unwrap();
+    }
+    let state_path = esp_root.join("EFI/deckboot/state.bin");
+    let target = r"e612f95e-1111-4222-8333-444455556666:\EFI\MICROSOFT\BOOT\BOOTMGFW.EFI";
+    let pending = boot_config::BootLoopState::idle().arm_for_guarded_auto_boot(target, true);
+    fs::write(&state_path, pending.encode()).unwrap();
+    let set_current = |n: u16| {
+        fw.seed(
+            EFI_GLOBAL_VARIABLE_GUID_STR,
+            "BootCurrent",
+            EFI_VARIABLE_VOLATILE_BS_RT,
+            n.to_le_bytes().to_vec(),
+        )
+    };
+    set_current(1);
+    assert!(!core.run_boot_guard(false).unwrap().state_bin_confirmed);
+    assert_eq!(fs::read(&state_path).unwrap(), pending.encode());
+    set_current(0);
+    assert!(core.run_boot_guard(false).unwrap().state_bin_confirmed);
+    assert_eq!(
+        boot_config::BootLoopState::decode(&fs::read(state_path).unwrap())
+            .unwrap()
+            .status,
+        boot_config::BootLoopStateStatus::Confirmed
     );
 }

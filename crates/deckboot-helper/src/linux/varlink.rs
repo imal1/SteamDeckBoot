@@ -12,11 +12,15 @@ use zlink::connection::{PeerInfo, socket::FetchPeerCredentials};
 use zlink::tokio::unix::Listener as ZlinkUnixListener;
 use zlink::{ReplyError, Server, interface, introspect, varlink_service};
 
+use crate::audit::AuditLogReport;
 use crate::auth::{PeerAuthPolicy, PeerCredentials};
+use crate::boot_guard::{BootGuardRunReport, RepairSteamOsReport};
+use crate::diagnostics::DiagnosticsReport;
 use crate::model::{
     BootGuardReport, HelperError, HelperStatus, InstallReport, InstallRequest, PreflightReport,
     UninstallReport, UninstallRequest, WriteConfigReport,
 };
+use crate::snapshots::{RollbackSnapshotReport, SnapshotListReport, SnapshotSummary};
 use crate::traits::HelperDispatch;
 
 /// First file descriptor passed by systemd socket activation (`SD_LISTEN_FDS_START`).
@@ -63,6 +67,19 @@ pub enum VarlinkHelperError {
     IntegrityMismatch {
         detail: String,
     },
+    ConfirmationRequired {
+        detail: String,
+    },
+    SteamosLoaderInvalid {
+        detail: String,
+    },
+    SnapshotNotFound {
+        snapshot_id: String,
+    },
+    SnapshotCorrupted {
+        snapshot_id: String,
+        detail: String,
+    },
     #[zlink(varlink_service)]
     Service(varlink_service::Error<'static>),
 }
@@ -91,6 +108,16 @@ impl From<HelperError> for VarlinkHelperError {
             HelperError::StorageIo { detail } => Self::StorageIo { detail },
             HelperError::ServiceIo { detail } => Self::ServiceIo { detail },
             HelperError::IntegrityMismatch { detail } => Self::IntegrityMismatch { detail },
+            HelperError::ConfirmationRequired { detail } => Self::ConfirmationRequired { detail },
+            HelperError::SteamosLoaderInvalid { detail } => Self::SteamosLoaderInvalid { detail },
+            HelperError::SnapshotNotFound { snapshot_id } => Self::SnapshotNotFound { snapshot_id },
+            HelperError::SnapshotCorrupted {
+                snapshot_id,
+                detail,
+            } => Self::SnapshotCorrupted {
+                snapshot_id,
+                detail,
+            },
         }
     }
 }
@@ -244,6 +271,87 @@ where
         self.authorize_peer(&mut peer).await?;
         self.core
             .write_config(&toml_content)
+            .map_err(VarlinkHelperError::from)
+    }
+
+    /// Runs read-only EFI Health Diagnostics (3 low-risk auto-healable + 5 high-risk confirmation-required + handoff).
+    async fn run_diagnostics(
+        &self,
+        #[zlink(peer_info)] mut peer: PeerInfo<'_, Sock>,
+    ) -> Result<DiagnosticsReport, VarlinkHelperError> {
+        self.authorize_peer(&mut peer).await?;
+        self.core
+            .run_diagnostics()
+            .map_err(VarlinkHelperError::from)
+    }
+
+    /// Runs the Silent Boot Guard self-healing engine (confirms state.bin + heals only low-risk own-entry items).
+    async fn run_boot_guard(
+        &self,
+        force: Option<bool>,
+        #[zlink(peer_info)] mut peer: PeerInfo<'_, Sock>,
+    ) -> Result<BootGuardRunReport, VarlinkHelperError> {
+        self.authorize_peer(&mut peer).await?;
+        self.core
+            .run_boot_guard(force.unwrap_or(false))
+            .map_err(VarlinkHelperError::from)
+    }
+
+    /// Confirmed one-click repair restoring the SteamOS `steamcl.efi` Firmware Boot Entry (zero `.efi` overwrite).
+    async fn repair_steam_os_entry(
+        &self,
+        confirmed: bool,
+        #[zlink(peer_info)] mut peer: PeerInfo<'_, Sock>,
+    ) -> Result<RepairSteamOsReport, VarlinkHelperError> {
+        self.authorize_peer(&mut peer).await?;
+        self.core
+            .repair_steamos_entry(confirmed)
+            .map_err(VarlinkHelperError::from)
+    }
+
+    /// Atomically creates a lightweight Boot Snapshot (NVRAM + `deckboot.toml` + `prev.efi` + SHA-256 manifest).
+    async fn create_snapshot(
+        &self,
+        reason: Option<String>,
+        #[zlink(peer_info)] mut peer: PeerInfo<'_, Sock>,
+    ) -> Result<SnapshotSummary, VarlinkHelperError> {
+        self.authorize_peer(&mut peer).await?;
+        self.core
+            .create_snapshot(reason)
+            .map_err(VarlinkHelperError::from)
+    }
+
+    /// Lists committed Boot Snapshots (strictly ignoring incomplete `.tmp-*` crash-leftover directories).
+    async fn list_snapshots(
+        &self,
+        #[zlink(peer_info)] mut peer: PeerInfo<'_, Sock>,
+    ) -> Result<SnapshotListReport, VarlinkHelperError> {
+        self.authorize_peer(&mut peer).await?;
+        self.core.list_snapshots().map_err(VarlinkHelperError::from)
+    }
+
+    /// Atomically rolls back `prev.efi`, `deckboot.toml`, and `DeckBoot` NVRAM from a verified Boot Snapshot.
+    async fn rollback_snapshot(
+        &self,
+        snapshot_id: String,
+        confirmed: bool,
+        #[zlink(peer_info)] mut peer: PeerInfo<'_, Sock>,
+    ) -> Result<RollbackSnapshotReport, VarlinkHelperError> {
+        self.authorize_peer(&mut peer).await?;
+        self.core
+            .rollback_snapshot(&snapshot_id, confirmed)
+            .map_err(VarlinkHelperError::from)
+    }
+
+    /// Reads structured JSONL audit records from `<state_dir>/audit.jsonl`.
+    async fn read_audit_log(
+        &self,
+        limit: Option<u32>,
+        #[zlink(peer_info)] mut peer: PeerInfo<'_, Sock>,
+    ) -> Result<AuditLogReport, VarlinkHelperError> {
+        self.authorize_peer(&mut peer).await?;
+        self.core
+            .read_audit_log(limit)
             .map_err(VarlinkHelperError::from)
     }
 }

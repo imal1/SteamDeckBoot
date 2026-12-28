@@ -1,10 +1,10 @@
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::core::sha256_hex;
-use crate::model::{HelperError, HostEspCandidate};
+use crate::model::{HelperError, HostEspCandidate, MAX_EFI_BYTES};
 use crate::traits::EspBackend;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -33,12 +33,12 @@ impl EspBackend for FsEspBackend {
         esp: &HostEspCandidate,
         rel_name: &str,
     ) -> Result<Option<Vec<u8>>, HelperError> {
-        let target = resolve_confined_deckboot_path(Path::new(&esp.mount_path), rel_name, false)?;
+        let target = resolve_confined_deckboot_path(Path::new(&esp.mount_path), rel_name, true)?;
         match fs::symlink_metadata(&target) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
+                if !meta.is_file() || meta.len() > MAX_EFI_BYTES as u64 {
                     return Err(HelperError::StorageIo {
-                        detail: format!("refusing to follow symlink at {}", target.display()),
+                        detail: format!("invalid file or size at {}", target.display()),
                     });
                 }
             }
@@ -160,6 +160,25 @@ impl EspBackend for FsEspBackend {
         Ok(target.to_string_lossy().into_owned())
     }
 
+    fn remove_deckboot_file(&self, esp: &HostEspCandidate, name: &str) -> Result<(), HelperError> {
+        if !matches!(
+            name,
+            crate::DECKBOOT_EFI_FILENAME | crate::DECKBOOT_CONFIG_FILENAME
+        ) {
+            return Err(HelperError::StorageIo {
+                detail: "unexpected rollback filename".into(),
+            });
+        }
+        let target = resolve_confined_deckboot_path(Path::new(&esp.mount_path), name, true)?;
+        match fs::remove_file(&target) {
+            Ok(()) => sync_directory(&deckboot_dir_path(Path::new(&esp.mount_path))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(HelperError::StorageIo {
+                detail: format!("failed to remove {}: {e}", target.display()),
+            }),
+        }
+    }
+
     fn remove_deckboot_dir(&self, esp: &HostEspCandidate) -> Result<bool, HelperError> {
         let esp_root = Path::new(&esp.mount_path);
         let efi_dir = esp_root.join("EFI");
@@ -200,10 +219,136 @@ impl EspBackend for FsEspBackend {
         esp: &HostEspCandidate,
         rel_path: &str,
     ) -> Result<bool, HelperError> {
-        let normalized = validate_safe_relative_path(rel_path)?;
-        let candidate = Path::new(&esp.mount_path).join(normalized);
-        Ok(candidate.is_file())
+        let Some(resolved) = resolve_readonly_esp_path(Path::new(&esp.mount_path), rel_path)?
+        else {
+            return Ok(false);
+        };
+        Ok(resolved.is_file())
     }
+
+    fn read_esp_file_readonly(
+        &self,
+        esp: &HostEspCandidate,
+        rel_path: &str,
+    ) -> Result<Option<Vec<u8>>, HelperError> {
+        let Some(resolved) = resolve_readonly_esp_path(Path::new(&esp.mount_path), rel_path)?
+        else {
+            return Ok(None);
+        };
+        let meta = fs::symlink_metadata(&resolved).map_err(|e| HelperError::StorageIo {
+            detail: format!("failed to stat {}: {e}", resolved.display()),
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(HelperError::StorageIo {
+                detail: format!("refusing to follow symlink at {}", resolved.display()),
+            });
+        }
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        if meta.len() > MAX_EFI_BYTES as u64 {
+            return Err(HelperError::StorageIo {
+                detail: format!(
+                    "ESP file {} exceeds maximum read limit ({} > {MAX_EFI_BYTES} bytes)",
+                    resolved.display(),
+                    meta.len()
+                ),
+            });
+        }
+        let file = fs::File::open(&resolved).map_err(|e| HelperError::StorageIo {
+            detail: format!("failed to open {}: {e}", resolved.display()),
+        })?;
+        let mut buf = Vec::with_capacity(meta.len() as usize);
+        file.take((MAX_EFI_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| HelperError::StorageIo {
+                detail: format!("failed to read {}: {e}", resolved.display()),
+            })?;
+        if buf.len() > MAX_EFI_BYTES {
+            return Err(HelperError::StorageIo {
+                detail: format!(
+                    "ESP file {} exceeds maximum read limit ({MAX_EFI_BYTES} bytes)",
+                    resolved.display()
+                ),
+            });
+        }
+        Ok(Some(buf))
+    }
+}
+
+/// Resolves a validated relative ESP path read-only, rejecting symlinks at every segment and
+/// falling back to ASCII case-insensitive directory lookup so both VFAT and ext4 sandboxes match.
+fn resolve_readonly_esp_path(
+    esp_root: &Path,
+    rel_path: &str,
+) -> Result<Option<PathBuf>, HelperError> {
+    let clean = validate_safe_relative_path(rel_path)?;
+    let mut cur = esp_root.to_path_buf();
+    for comp in clean.components() {
+        let Component::Normal(target_seg) = comp else {
+            return Err(HelperError::StorageIo {
+                detail: format!("disallowed path component in '{rel_path}'"),
+            });
+        };
+        let direct = cur.join(target_seg);
+        match fs::symlink_metadata(&direct) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(HelperError::StorageIo {
+                        detail: format!(
+                            "symlink not permitted inside ESP path: {}",
+                            direct.display()
+                        ),
+                    });
+                }
+                cur = direct;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let target_lower = target_seg.to_string_lossy().to_ascii_lowercase();
+                let entries = match fs::read_dir(&cur) {
+                    Ok(rd) => rd,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(err) => {
+                        return Err(HelperError::StorageIo {
+                            detail: format!("failed to scan {}: {err}", cur.display()),
+                        });
+                    }
+                };
+                let mut matched = None;
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name.to_string_lossy().to_ascii_lowercase() == target_lower {
+                        let candidate = entry.path();
+                        let meta = fs::symlink_metadata(&candidate).map_err(|err| {
+                            HelperError::StorageIo {
+                                detail: format!("failed to stat {}: {err}", candidate.display()),
+                            }
+                        })?;
+                        if meta.file_type().is_symlink() {
+                            return Err(HelperError::StorageIo {
+                                detail: format!(
+                                    "symlink not permitted inside ESP path: {}",
+                                    candidate.display()
+                                ),
+                            });
+                        }
+                        matched = Some(candidate);
+                        break;
+                    }
+                }
+                let Some(next) = matched else {
+                    return Ok(None);
+                };
+                cur = next;
+            }
+            Err(e) => {
+                return Err(HelperError::StorageIo {
+                    detail: format!("failed to stat {}: {e}", direct.display()),
+                });
+            }
+        }
+    }
+    Ok(Some(cur))
 }
 
 fn validate_safe_relative_path(raw: &str) -> Result<PathBuf, HelperError> {
@@ -320,7 +465,7 @@ fn ensure_no_symlinks_between(base: &Path, target: &Path) -> Result<(), HelperEr
     Ok(())
 }
 
-fn sync_directory(dir: &Path) -> Result<(), HelperError> {
+pub(crate) fn sync_directory(dir: &Path) -> Result<(), HelperError> {
     #[cfg(unix)]
     {
         let handle = fs::File::open(dir).map_err(|e| HelperError::StorageIo {

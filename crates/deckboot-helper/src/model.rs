@@ -26,8 +26,8 @@ pub const MIN_ESP_FREE_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum permitted size for `deckboot.efi` (32 MiB).
 pub const MAX_EFI_BYTES: usize = 32 * 1024 * 1024;
 
-/// Maximum permitted size for `deckboot.toml` (256 KiB).
-pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
+/// Maximum permitted size for `deckboot.toml` (same as UEFI).
+pub const MAX_CONFIG_BYTES: usize = boot_config::MAX_CONFIG_BYTES;
 
 /// Canonical SteamOS persistent helper directory (ADR-0008; survives A/B updates via `/opt`).
 pub const STEAMOS_OPT_DIR: &str = "/opt/deckboot";
@@ -321,6 +321,19 @@ pub enum HelperError {
     IntegrityMismatch {
         detail: String,
     },
+    ConfirmationRequired {
+        detail: String,
+    },
+    SteamosLoaderInvalid {
+        detail: String,
+    },
+    SnapshotNotFound {
+        snapshot_id: String,
+    },
+    SnapshotCorrupted {
+        snapshot_id: String,
+        detail: String,
+    },
 }
 
 impl fmt::Display for HelperError {
@@ -351,6 +364,19 @@ impl fmt::Display for HelperError {
             Self::IntegrityMismatch { detail } => {
                 write!(f, "post-write integrity check failed: {detail}")
             }
+            Self::ConfirmationRequired { detail } => {
+                write!(f, "explicit user confirmation required: {detail}")
+            }
+            Self::SteamosLoaderInvalid { detail } => {
+                write!(f, "SteamOS steamcl.efi loader invalid or missing: {detail}")
+            }
+            Self::SnapshotNotFound { snapshot_id } => {
+                write!(f, "Boot Snapshot not found: {snapshot_id}")
+            }
+            Self::SnapshotCorrupted {
+                snapshot_id,
+                detail,
+            } => write!(f, "Boot Snapshot '{snapshot_id}' is corrupted: {detail}"),
         }
     }
 }
