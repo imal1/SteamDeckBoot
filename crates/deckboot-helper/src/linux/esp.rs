@@ -3,7 +3,7 @@ use std::fs;
 use std::io::Read;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -40,13 +40,27 @@ impl HostProbe for SteamOsHostProbe {
     }
 
     fn read_source_efi(&self, source_path: &str) -> Result<Vec<u8>, HelperError> {
+        // SAFETY: geteuid has no preconditions. Only a root installer may supply
+        // a path to the live probe, even when invoked outside Varlink.
+        if self.sandbox_root.is_none() && unsafe { libc::geteuid() } != 0 {
+            return Err(HelperError::PermissionDenied {
+                detail: "live installation requires root".into(),
+            });
+        }
         if source_path.trim().is_empty() {
             return Err(HelperError::InvalidEfiImage {
                 detail: "efi_source_path must not be empty".to_string(),
             });
         }
         let path = Path::new(source_path);
-        let meta = fs::metadata(path).map_err(|e| HelperError::InvalidEfiImage {
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|e| HelperError::InvalidEfiImage {
+                detail: format!("cannot open source EFI '{}': {e}", path.display()),
+            })?;
+        let meta = file.metadata().map_err(|e| HelperError::InvalidEfiImage {
             detail: format!("cannot inspect source EFI '{}': {e}", path.display()),
         })?;
         if !meta.is_file() {
@@ -63,9 +77,6 @@ impl HostProbe for SteamOsHostProbe {
                 ),
             });
         }
-        let mut file = fs::File::open(path).map_err(|e| HelperError::InvalidEfiImage {
-            detail: format!("cannot open source EFI '{}': {e}", path.display()),
-        })?;
         let mut buf = Vec::with_capacity(meta.len() as usize);
         file.by_ref()
             .take((MAX_EFI_BYTES + 1) as u64)

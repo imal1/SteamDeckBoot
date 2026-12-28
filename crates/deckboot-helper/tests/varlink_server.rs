@@ -276,6 +276,17 @@ fn varlink_server_introspection_and_lifecycle_round_trip_with_varlinkctl() {
         sha256_hex(&minimal_valid_uefi_pe(b"UNMODIFIED_STEAMCL"))
     );
 
+    // The complete reply and audit must survive self-uninstall without an external signal.
+    for _ in 0..100 {
+        if server_thread.is_finished() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        server_thread.is_finished(),
+        "uninstalled service remained available"
+    );
     let _ = tx.send(());
     server_thread.join().unwrap();
 }
@@ -306,9 +317,14 @@ fn varlink_server_denies_unauthorized_peer_via_so_peercred() {
             .unwrap();
         rt.block_on(async move {
             let listener = bind_unix_listener(&sock_for_thread).unwrap();
-            serve_varlink_with_shutdown(listener, service, None, async move {
-                let _ = rx.await;
-            })
+            serve_varlink_with_shutdown(
+                listener,
+                service,
+                Some(Duration::from_millis(1600)),
+                async move {
+                    let _ = rx.await;
+                },
+            )
             .await
             .unwrap();
         });
@@ -333,6 +349,7 @@ fn varlink_server_denies_unauthorized_peer_via_so_peercred() {
         "expected PermissionDenied error from varlinkctl, got: {stderr}"
     );
 
+    std::thread::sleep(Duration::from_millis(900));
     // Also verify the exact Varlink wire error identifier directly over the Unix stream socket.
     {
         use std::io::{Read, Write};
@@ -350,6 +367,16 @@ fn varlink_server_denies_unauthorized_peer_via_so_peercred() {
         assert_eq!(wire["error"], "org.varlink.service.PermissionDenied");
     }
 
+    for _ in 0..120 {
+        if server_thread.is_finished() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        server_thread.is_finished(),
+        "denied calls extended service lifetime"
+    );
     let _ = tx.send(());
     server_thread.join().unwrap();
 }

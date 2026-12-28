@@ -207,7 +207,14 @@ HASH_BOOTMGFW_AFTER="$(sha256sum "${SANDBOX}/esp/EFI/Microsoft/Boot/bootmgfw.efi
 [ "${HASH_STEAMCL_BEFORE}" = "${HASH_STEAMCL_AFTER}" ]
 [ "${HASH_BOOTMGFW_BEFORE}" = "${HASH_BOOTMGFW_AFTER}" ]
 
-kill -TERM "${HELPER_PID}"
+for _ in $(seq 1 100); do
+  kill -0 "${HELPER_PID}" 2>/dev/null || break
+  sleep 0.05
+done
+if kill -0 "${HELPER_PID}" 2>/dev/null; then
+  echo "Uninstall reply arrived but the service did not exit" >&2
+  exit 1
+fi
 wait "${HELPER_PID}"
 HELPER_PID=""
 

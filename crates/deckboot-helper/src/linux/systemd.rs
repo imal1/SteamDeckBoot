@@ -43,7 +43,7 @@ pub fn render_helper_service_unit() -> String {
         "[Unit]\n\
 Description=DeckBoot Privileged Helper Service (Varlink)\n\
 Documentation=https://github.com/imal1/SteamDeckBoot\n\
-Requires={UNIT_HELPER_SOCKET}\n\
+Wants={UNIT_HELPER_SOCKET}\n\
 After=local-fs.target\n\
 \n\
 [Service]\n\
@@ -289,9 +289,20 @@ impl ServiceBackend for SteamOsServiceBackend {
         keep_snapshots: bool,
     ) -> Result<RemovedServiceInfo, HelperError> {
         if self.manage_live_systemd {
-            let _ = self.run_systemctl(&["disable", "--now", UNIT_BOOT_GUARD_SERVICE]);
-            let _ = self.run_systemctl(&["disable", "--now", UNIT_HELPER_SOCKET]);
-            let _ = self.run_systemctl(&["stop", UNIT_HELPER_SERVICE]);
+            // With Wants= the socket can be disabled without terminating our
+            // current Varlink call. The serving process exits after flushing its reply.
+            for unit in [UNIT_BOOT_GUARD_SERVICE, UNIT_HELPER_SOCKET] {
+                if self
+                    .systemd_dir
+                    .join(unit)
+                    .try_exists()
+                    .map_err(|e| HelperError::ServiceIo {
+                        detail: format!("cannot inspect {unit}: {e}"),
+                    })?
+                {
+                    self.run_systemctl(&["disable", "--now", unit])?;
+                }
+            }
         }
 
         remove_if_exists(&self.guard_wants_link())?;
@@ -310,7 +321,7 @@ impl ServiceBackend for SteamOsServiceBackend {
         }
 
         if self.manage_live_systemd {
-            let _ = self.run_systemctl(&["daemon-reload"]);
+            self.run_systemctl(&["daemon-reload"])?;
         }
 
         let snapshots_dir = self.opt_dir.join("snapshots");

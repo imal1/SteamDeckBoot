@@ -44,6 +44,22 @@ impl PeerAuthPolicy {
         Self::new([1000], [])
     }
 
+    /// A privileged server must never open an arbitrary EFI path chosen by an
+    /// ordinary console peer. An unprivileged sandbox may serve its own UID.
+    pub fn authorize_install(
+        &self,
+        creds: &PeerCredentials,
+        service_uid: u32,
+    ) -> Result<(), HelperError> {
+        self.authorize(creds)?;
+        if creds.uid != 0 && creds.uid != service_uid {
+            return Err(HelperError::PermissionDenied {
+                detail: "only an elevated installer can select a host EFI source".into(),
+            });
+        }
+        Ok(())
+    }
+
     /// Authorizes `creds`, returning [`HelperError::PermissionDenied`] on any unauthorized peer.
     pub fn authorize(&self, creds: &PeerCredentials) -> Result<(), HelperError> {
         if creds.uid == 0 {

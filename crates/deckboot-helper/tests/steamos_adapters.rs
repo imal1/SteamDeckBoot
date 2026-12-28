@@ -364,6 +364,10 @@ fn packaging_steamos_systemd_units_match_generator_and_atomic_update_preservatio
     assert!(socket_file.contains("WantedBy=sockets.target"));
 
     assert!(service_file.contains("ExecStart=/opt/deckboot/deckboot-helper serve"));
+    assert!(
+        !service_file.contains("Requires=deckboot-helper.socket"),
+        "socket removal would stop the serving process"
+    );
     assert!(service_file.contains("User=root"));
     assert!(service_file.contains("Group=root"));
     assert!(!service_file.contains("/var/lib/deckboot"));
@@ -373,4 +377,38 @@ fn packaging_steamos_systemd_units_match_generator_and_atomic_update_preservatio
     assert!(guard_file.contains("ExecStart=/opt/deckboot/deckboot-helper boot-guard"));
     assert!(guard_file.contains("User=root"));
     assert!(guard_file.contains("WantedBy=multi-user.target"));
+}
+
+#[test]
+fn ordinary_source_is_only_accepted_by_the_unprivileged_sandbox() {
+    use deckboot_helper::{HostProbe, linux::SteamOsHostProbe};
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("untrusted.efi");
+    let payload = minimal_valid_uefi_pe(b"user");
+    fs::write(&source, &payload).unwrap();
+    let path = source.to_str().unwrap();
+    assert_eq!(
+        SteamOsHostProbe::sandbox(tmp.path())
+            .read_source_efi(path)
+            .unwrap(),
+        payload
+    );
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        assert!(SteamOsHostProbe::live().read_source_efi(path).is_err());
+    }
+    let peer = deckboot_helper::PeerCredentials {
+        uid: 1000,
+        gid: 1000,
+        supplementary_gids: vec![],
+        pid: None,
+    };
+    let auth = deckboot_helper::PeerAuthPolicy::steamos_default();
+    assert!(auth.authorize(&peer).is_ok());
+    assert!(auth.authorize_install(&peer, 0).is_err());
+    assert!(auth.authorize_install(&peer, 1000).is_ok());
+    assert!(
+        auth.authorize_install(&deckboot_helper::PeerCredentials { uid: 0, ..peer }, 0)
+            .is_ok()
+    );
 }

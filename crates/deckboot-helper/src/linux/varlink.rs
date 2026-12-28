@@ -122,11 +122,12 @@ impl From<HelperError> for VarlinkHelperError {
     }
 }
 
-/// Shared idle activity tracker updated on every Varlink method call.
+/// Shared idle activity tracker updated only by authorized calls.
 #[derive(Clone, Debug)]
 struct ActivityTracker {
     started: Instant,
     last_touch_ms: Arc<AtomicU64>,
+    uninstalled: Arc<tokio::sync::Notify>,
 }
 
 impl ActivityTracker {
@@ -134,6 +135,7 @@ impl ActivityTracker {
         Self {
             started: Instant::now(),
             last_touch_ms: Arc::new(AtomicU64::new(0)),
+            uninstalled: Arc::default(),
         }
     }
 
@@ -169,12 +171,12 @@ impl HelperVarlinkInterface {
     async fn authorize_peer<Sock>(
         &self,
         peer: &mut PeerInfo<'_, Sock>,
+        selecting_source: bool,
     ) -> Result<(), VarlinkHelperError>
     where
         Sock: zlink::connection::Socket,
         Sock::ReadHalf: FetchPeerCredentials,
     {
-        self.activity.touch();
         let raw = peer
             .credentials()
             .await
@@ -189,9 +191,15 @@ impl HelperVarlinkInterface {
                 .collect(),
             pid: raw.process_id().map(|p| p.as_raw()),
         };
-        self.auth
-            .authorize(&creds)
-            .map_err(VarlinkHelperError::from)
+        if selecting_source {
+            // SAFETY: geteuid has no preconditions. Peer UID comes from SO_PEERCRED.
+            self.auth
+                .authorize_install(&creds, unsafe { libc::geteuid() })?;
+        } else {
+            self.auth.authorize(&creds)?;
+        }
+        self.activity.touch();
+        Ok(())
     }
 }
 
@@ -207,7 +215,7 @@ where
         &self,
         #[zlink(peer_info)] mut peer: PeerInfo<'_, Sock>,
     ) -> Result<HelperStatus, VarlinkHelperError> {
-        self.authorize_peer(&mut peer).await?;
+        self.authorize_peer(&mut peer, false).await?;
         self.core.status().map_err(VarlinkHelperError::from)
     }
 
@@ -216,7 +224,7 @@ where
         &self,
         #[zlink(peer_info)] mut peer: PeerInfo<'_, Sock>,
     ) -> Result<PreflightReport, VarlinkHelperError> {
-        self.authorize_peer(&mut peer).await?;
+        self.authorize_peer(&mut peer, false).await?;
         self.core.preflight().map_err(VarlinkHelperError::from)
     }
 
@@ -228,7 +236,7 @@ where
         initial_config_toml: Option<String>,
         #[zlink(peer_info)] mut peer: PeerInfo<'_, Sock>,
     ) -> Result<InstallReport, VarlinkHelperError> {
-        self.authorize_peer(&mut peer).await?;
+        self.authorize_peer(&mut peer, true).await?;
         self.core
             .install(InstallRequest {
                 efi_source_path,
@@ -244,10 +252,11 @@ where
         keep_snapshots: bool,
         #[zlink(peer_info)] mut peer: PeerInfo<'_, Sock>,
     ) -> Result<UninstallReport, VarlinkHelperError> {
-        self.authorize_peer(&mut peer).await?;
-        self.core
-            .uninstall(UninstallRequest { keep_snapshots })
-            .map_err(VarlinkHelperError::from)
+        self.authorize_peer(&mut peer, false).await?;
+        let report = self.core.uninstall(UninstallRequest { keep_snapshots })?;
+        // run_until checks the signal between calls, after queuing this reply.
+        self.activity.uninstalled.notify_one();
+        Ok(report)
     }
 
     /// Enables or disables the optional Boot Guard service without modifying other OS boot entries.
@@ -256,7 +265,7 @@ where
         enabled: bool,
         #[zlink(peer_info)] mut peer: PeerInfo<'_, Sock>,
     ) -> Result<BootGuardReport, VarlinkHelperError> {
-        self.authorize_peer(&mut peer).await?;
+        self.authorize_peer(&mut peer, false).await?;
         self.core
             .set_boot_guard(enabled)
             .map_err(VarlinkHelperError::from)
@@ -268,7 +277,7 @@ where
         toml_content: String,
         #[zlink(peer_info)] mut peer: PeerInfo<'_, Sock>,
     ) -> Result<WriteConfigReport, VarlinkHelperError> {
-        self.authorize_peer(&mut peer).await?;
+        self.authorize_peer(&mut peer, false).await?;
         self.core
             .write_config(&toml_content)
             .map_err(VarlinkHelperError::from)
@@ -279,7 +288,7 @@ where
         &self,
         #[zlink(peer_info)] mut peer: PeerInfo<'_, Sock>,
     ) -> Result<DiagnosticsReport, VarlinkHelperError> {
-        self.authorize_peer(&mut peer).await?;
+        self.authorize_peer(&mut peer, false).await?;
         self.core
             .run_diagnostics()
             .map_err(VarlinkHelperError::from)
@@ -291,7 +300,7 @@ where
         force: Option<bool>,
         #[zlink(peer_info)] mut peer: PeerInfo<'_, Sock>,
     ) -> Result<BootGuardRunReport, VarlinkHelperError> {
-        self.authorize_peer(&mut peer).await?;
+        self.authorize_peer(&mut peer, false).await?;
         self.core
             .run_boot_guard(force.unwrap_or(false))
             .map_err(VarlinkHelperError::from)
@@ -303,7 +312,7 @@ where
         confirmed: bool,
         #[zlink(peer_info)] mut peer: PeerInfo<'_, Sock>,
     ) -> Result<RepairSteamOsReport, VarlinkHelperError> {
-        self.authorize_peer(&mut peer).await?;
+        self.authorize_peer(&mut peer, false).await?;
         self.core
             .repair_steamos_entry(confirmed)
             .map_err(VarlinkHelperError::from)
@@ -315,7 +324,7 @@ where
         reason: Option<String>,
         #[zlink(peer_info)] mut peer: PeerInfo<'_, Sock>,
     ) -> Result<SnapshotSummary, VarlinkHelperError> {
-        self.authorize_peer(&mut peer).await?;
+        self.authorize_peer(&mut peer, false).await?;
         self.core
             .create_snapshot(reason)
             .map_err(VarlinkHelperError::from)
@@ -326,7 +335,7 @@ where
         &self,
         #[zlink(peer_info)] mut peer: PeerInfo<'_, Sock>,
     ) -> Result<SnapshotListReport, VarlinkHelperError> {
-        self.authorize_peer(&mut peer).await?;
+        self.authorize_peer(&mut peer, false).await?;
         self.core.list_snapshots().map_err(VarlinkHelperError::from)
     }
 
@@ -337,7 +346,7 @@ where
         confirmed: bool,
         #[zlink(peer_info)] mut peer: PeerInfo<'_, Sock>,
     ) -> Result<RollbackSnapshotReport, VarlinkHelperError> {
-        self.authorize_peer(&mut peer).await?;
+        self.authorize_peer(&mut peer, false).await?;
         self.core
             .rollback_snapshot(&snapshot_id, confirmed)
             .map_err(VarlinkHelperError::from)
@@ -349,7 +358,7 @@ where
         limit: Option<u32>,
         #[zlink(peer_info)] mut peer: PeerInfo<'_, Sock>,
     ) -> Result<AuditLogReport, VarlinkHelperError> {
-        self.authorize_peer(&mut peer).await?;
+        self.authorize_peer(&mut peer, false).await?;
         self.core
             .read_audit_log(limit)
             .map_err(VarlinkHelperError::from)
@@ -514,6 +523,7 @@ where
     F: Future<Output = ()>,
 {
     let activity = service.activity();
+    let uninstalled = activity.uninstalled.clone();
     let server = Server::new(listener, service);
 
     let stop = async move {
@@ -533,18 +543,30 @@ where
         };
 
         tokio::select! {
+            _ = uninstalled.notified() => {}
             _ = external_stop => {}
             _ = idle_fut => {}
         }
     };
 
-    server
+    let stopped = server
         .run_until(stop)
         .await
-        .map(|_| ())
         .map_err(|e| HelperError::ServiceIo {
             detail: format!("varlink server terminated with error: {e}"),
-        })
+        })?;
+    drop(stopped.listener);
+    // zlink returns connections with potentially buffered replies. Flush them
+    // concurrently so a non-reading client cannot starve the uninstall response.
+    let mut flushes = tokio::task::JoinSet::new();
+    for mut connection in stopped.connections {
+        flushes.spawn(async move { connection.flush().await });
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while flushes.join_next().await.is_some() {}
+    })
+    .await;
+    Ok(())
 }
 
 /// Runs the Varlink server until `SIGTERM`, `SIGINT`, or optional `idle_timeout`.
