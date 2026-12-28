@@ -10,11 +10,12 @@ usage() {
   cat <<'EOF'
 Usage: scripts/verify.sh [--skip-qemu]
 
-Runs the full DeckBoot dual-target verification baseline:
+Runs the full DeckBoot verification baseline:
   1. Formatting check (cargo fmt --all -- --check)
   2. Host build, clippy (-D warnings), unit/integration tests, and sandboxed
      deckboot-helper Varlink (varlinkctl) smoke test
-     (including deckboot-efi/uefi-probe host lib/tests and boot-render --all-features tests)
+     (including deckboot-efi/uefi-probe host lib/tests and boot-render --all-features tests),
+     plus Windows (x86_64-pc-windows-gnu) cross-check & clippy (-D warnings) when installed
   3. UEFI (x86_64-unknown-uefi) build & clippy (-D warnings) across
      supported production/probe feature combinations (excluding rejected vello_cpu)
   4. QEMU/OVMF cold-boot smoke tests (deckboot-efi, multi-disk discovery Fast/Deep,
@@ -66,6 +67,14 @@ cargo test -p deckboot-efi --lib --tests
 cargo test -p uefi-probe --lib --tests
 cargo test -p boot-render --all-features --tests
 "${SCRIPT_DIR}/smoke-helper-varlink.sh"
+
+if command -v rustup >/dev/null 2>&1 && rustup target list --installed | grep -qx "x86_64-pc-windows-gnu"; then
+  echo "==> [2b/4] Cross-checking and linting Windows (x86_64-pc-windows-gnu) helper crates"
+  cargo check --target x86_64-pc-windows-gnu -p boot-config -p deckboot-helper --all-targets
+  cargo clippy --target x86_64-pc-windows-gnu -p boot-config -p deckboot-helper --all-targets -- -D warnings
+else
+  echo "==> [2b/4] Skipping Windows cross-check (target x86_64-pc-windows-gnu not installed)"
+fi
 
 echo "==> [3/4] Building and linting UEFI (x86_64-unknown-uefi) crates"
 cargo clippy --target x86_64-unknown-uefi "${UEFI_CRATES[@]}" -- -D warnings
