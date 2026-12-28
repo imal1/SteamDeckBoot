@@ -428,7 +428,7 @@ pub(crate) fn paint_card(painter: &mut impl VectorPainter, scene: &BootMenuScene
     );
 }
 
-fn paint_target_icon(
+pub(crate) fn paint_target_icon(
     painter: &mut impl VectorPainter,
     kind: BootTargetKind,
     cx: f32,
