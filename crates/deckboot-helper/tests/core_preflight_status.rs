@@ -173,6 +173,8 @@ impl ServiceBackend for MockService {
     fn set_boot_guard_enabled(&self, enabled: bool) -> Result<BootGuardReport, HelperError> {
         *self.guard_enabled.lock().unwrap() = enabled;
         Ok(BootGuardReport {
+            config_synced: false,
+            warning: None,
             enabled,
             unit_name: "deckboot-guard.service".to_string(),
         })
@@ -188,6 +190,7 @@ impl ServiceBackend for MockService {
     ) -> Result<RemovedServiceInfo, HelperError> {
         *self.guard_enabled.lock().unwrap() = false;
         Ok(RemovedServiceInfo {
+            cleanup_pending_reboot: false,
             removed_units: vec!["deckboot-helper.socket".to_string()],
             removed_helper_dir: !keep_snapshots,
             snapshots_preserved: keep_snapshots,
@@ -506,4 +509,55 @@ fn status_reports_handoff_metadata_from_volatile_deckboot_and_uapi_vars() {
         status.handoff.uapi_loader_info.as_deref(),
         Some("DeckBoot 0.1.0")
     );
+}
+
+#[test]
+fn preflight_requires_one_verified_internal_host_before_considering_writability() {
+    let host = valid_host_esp();
+    let duplicate = HostEspCandidate {
+        mount_path: "/second/esp".into(),
+        device_path: Some("/dev/nvme1n1p1".into()),
+        part_uuid: Some("36d6f4cc-3e04-4797-b2f8-8217cfbbac15".into()),
+        ..host.clone()
+    };
+    for candidates in [
+        vec![host.clone(), duplicate.clone()],
+        vec![duplicate.clone(), host.clone()],
+        vec![
+            HostEspCandidate {
+                writable: false,
+                ..host.clone()
+            },
+            duplicate,
+        ],
+        vec![HostEspCandidate {
+            device_path: Some("/dev/sdb1".into()),
+            ..host.clone()
+        }],
+        vec![HostEspCandidate {
+            device_path: None,
+            ..host.clone()
+        }],
+        vec![HostEspCandidate {
+            partition_start_lba: 0,
+            ..host.clone()
+        }],
+        vec![HostEspCandidate {
+            partition_size_lba: 0,
+            ..host.clone()
+        }],
+        vec![HostEspCandidate {
+            mount_path: "/mnt/usb".into(),
+            ..host.clone()
+        }],
+    ] {
+        let platform = MockPlatform::default();
+        platform.firmware.set_secure_boot(0);
+        *platform.probe.candidates.lock().unwrap() = candidates.clone();
+        let report = HelperCore::new(platform).preflight().unwrap();
+        assert!(
+            report.host_esp.is_none() && !report.ok,
+            "accepted {candidates:?}"
+        );
+    }
 }

@@ -3,12 +3,14 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+# Feature-specific smoke binaries must never replace the production EFI.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/smoke-${0##*/}"
 
 usage() {
   cat <<'EOF'
 Usage: scripts/smoke-menu.sh [options]
 
-Builds deckboot.efi (--features smoke-menu) and runs three end-to-end QEMU/OVMF
+Builds deckboot.efi (--features smoke-menu) and runs five end-to-end QEMU/OVMF
 interactive menu smoke cases with GOP graphics enabled:
   - Case A (valid \EFI\deckboot\deckboot.toml):
       Renders graphical menu via boot-render on GOP, drives live UEFI input
@@ -175,7 +177,7 @@ if [ -z "$EFI_PATH" ]; then
     exit 2
   fi
   cargo "${CARGO_ARGS[@]}"
-  EFI_PATH="${REPO_ROOT}/target/x86_64-unknown-uefi/${PROFILE}/deckboot.efi"
+  EFI_PATH="${CARGO_TARGET_DIR}/x86_64-unknown-uefi/${PROFILE}/deckboot.efi"
 fi
 
 if [ ! -r "$EFI_PATH" ]; then
@@ -222,9 +224,9 @@ def make_pe32plus_efi(osrel: bytes | None = None) -> bytes:
     opt = coff + 20
     opt_size = 240
     sec_off = opt + opt_size
-    num_sec = 1 if osrel is not None else 0
+    num_sec = 3 if osrel is not None else 1
     data_off = 0x400
-    total = data_off + max(len(osrel), 512) if osrel is not None else sec_off
+    total = data_off + max(len(osrel), 512) if osrel is not None else data_off
     buf = bytearray(total)
     buf[0:2] = b"MZ"
     struct.pack_into("<I", buf, 0x3C, e_lfanew)
@@ -234,7 +236,14 @@ def make_pe32plus_efi(osrel: bytes | None = None) -> bytes:
     struct.pack_into("<H", buf, coff + 16, opt_size)
     struct.pack_into("<H", buf, opt + 0, 0x020B)
     struct.pack_into("<H", buf, opt + 68, 10)
+    struct.pack_into("<H", buf, coff + 18, 2)
+    struct.pack_into("<I", buf, opt + 16, 0x1000)
+    struct.pack_into("<II", buf, opt + 56, 0x8000, 512)
+    text = sec_off + (num_sec - 1) * 40
+    struct.pack_into("<8sIIII", buf, text, b".text", 256, 0x1000, 256, 512)
+    struct.pack_into("<I", buf, text + 36, 0x60000020)
     if osrel is not None:
+        struct.pack_into("<8sIIII", buf, sec_off + 40, b".linux", 256, 0x2000, 256, 768)
         buf[sec_off : sec_off + 8] = b".osrel\0\0"
         struct.pack_into("<I", buf, sec_off + 8, len(osrel))
         raw_size = ((len(osrel) + 511) // 512) * 512
@@ -366,7 +375,9 @@ uki_efi = write_file(
     make_pe32plus_efi(b'NAME="Arch Linux"\nPRETTY_NAME="Arch Linux"\nVERSION_ID=2026.12\n'),
 )
 usb_fat = make_fat_partition(
-    tmp_dir, "usb", 4, "LIVEUSB", ["/EFI", "/EFI/BOOT"], [(dummy_efi, "/EFI/BOOT/BOOTX64.EFI")]
+    tmp_dir, "usb", 4, "LIVEUSB", ["/EFI", "/EFI/BOOT", "/EFI/deckboot"],
+    [(dummy_efi, "/EFI/BOOT/BOOTX64.EFI"),
+     (write_file(os.path.join(tmp_dir,"foreign.toml"), b"schema_version = 1\ntimeout_secs = 1\n"), "/EFI/deckboot/deckboot.toml")]
 )
 disk_usb = os.path.join(tmp_dir, "disk_usb.img")
 build_gpt_disk(
@@ -386,6 +397,8 @@ def prepare_internal_disk(case_dir: str, config_bytes: bytes | None) -> str:
         (dummy_efi, "/EFI/Microsoft/Boot/bootmgfw.efi"),
         (uki_efi, "/EFI/Linux/arch-linux.efi"),
     ]
+    if os.path.basename(case_dir) == "case_b3_interrupted":
+        files.append((write_file(os.path.join(case_dir, "rollback.pending"), b"snap-1"), "/EFI/deckboot/rollback.pending"))
     if config_bytes is not None:
         cfg_file = write_file(os.path.join(case_dir, "deckboot.toml"), config_bytes)
         files.append((cfg_file, "/EFI/deckboot/deckboot.toml"))
@@ -423,7 +436,10 @@ def run_interactive_case(
 ) -> str:
     case_dir = os.path.join(tmp_dir, case_name)
     os.makedirs(case_dir, exist_ok=True)
-    disk_int = prepare_internal_disk(case_dir, config_bytes)
+    if case_name == "case_a_reboot":
+        disk_int = os.path.join(tmp_dir, "case_a_graphical", "disk_internal.img")
+    else:
+        disk_int = prepare_internal_disk(case_dir, config_bytes)
     vars_copy = os.path.join(case_dir, "ovmf_vars.fd")
     shutil.copyfile(ovmf_vars, vars_copy)
 
@@ -581,6 +597,18 @@ log_a = run_interactive_case(
     ],
 )
 
+# Reopen the same ESP in a new firmware session to verify the persisted preference.
+log_reboot = run_interactive_case(
+    "case_a_reboot", None,
+    steps=[
+        (r"\[MENU_READY\]", b"\x1b[B"),
+        (r'\[MENU_RENDER\] mode=graphical .*selected=1 label="Windows Boot Manager"', b"\r"),
+    ],
+    required_patterns=[
+        ("remembered BootNext",r'\[MENU_ACTION\] boot target_id=.* label="Windows Boot Manager" .*bootnext=true'),
+    ],
+)
+
 # Case B1: Corrupted TOML syntax -> unconditional ASCII emergency fallback
 corrupt_toml = b"schema_version = 1\nthis is corrupted\n"
 log_b1 = run_interactive_case(
@@ -613,12 +641,25 @@ log_b2 = run_interactive_case(
     ],
 )
 
-print("smoke-menu: PASS (Case A graphical+nav/BootNext/DeepScan/BIOS + Case B1 corrupt-TOML ASCII fallback + Case B2 missing-TOML ASCII fallback)")
+# Case B3: an uncommitted rollback must ignore even a well-formed countdown config.
+log_b3 = run_interactive_case(
+    "case_b3_interrupted",
+    b"schema_version = 1\ntimeout_secs = 1\ndefault_target = 'Windows Boot Manager'\n",
+    steps=[(r"\[MENU_READY\]", b"\r")],
+    required_patterns=[
+        ("pending rollback", r'\[MENU_BOOT\] config=ascii_emergency .*reason="Rollback pending'),
+        ("manual boot", r'\[MENU_ACTION\] boot target_id=.* label="SteamOS"'),
+    ],
+)
+
+print("smoke-menu: PASS (Case A graphical+nav/BootNext/reboot persistence/DeepScan/BIOS + Case B1 corrupt-TOML ASCII fallback + Case B2 missing-TOML ignores USB + Case B3 interrupted rollback ASCII fallback)")
 if show_output:
     for title, content in [
         ("CASE A (GRAPHICAL)", log_a),
+        ("CASE A (REBOOT)", log_reboot),
         ("CASE B1 (CORRUPT TOML -> ASCII FALLBACK)", log_b1),
         ("CASE B2 (MISSING TOML -> ASCII FALLBACK)", log_b2),
+        ("CASE B3 (ROLLBACK PENDING -> ASCII FALLBACK)", log_b3),
     ]:
         print(f"\n=== {title} ===")
         for line in content.splitlines():

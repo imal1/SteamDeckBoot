@@ -51,9 +51,7 @@ fn sample_menu_view() -> MenuView {
             text: String::from("Fast scan complete: 3 Boot Targets"),
         }),
         status_hint: Some(String::from("Panel: 800x1280 (90 deg CW)")),
-        action_bar: String::from(
-            "[Up/Down] Select  [Enter] Boot  [R] Deep Scan  [B] Toggle BootNext  [F2] BIOS",
-        ),
+        action_bar: String::from(boot_render::DEFAULT_ACTION_BAR),
         theme: MenuTheme::from_config(&ThemeConfig::default()),
     }
 }
@@ -194,6 +192,10 @@ fn snapshot_800x1280_steam_deck_vertical_rotated_panel() {
     assert_eq!(physical.pixel_at(ptl_x, ptl_y), Some(logical_tl));
     assert_eq!(physical.pixel_at(pbr_x, pbr_y), Some(logical_br));
 
+    assert_eq!(
+        sha256_hex(&physical.sha256()),
+        "bcc2988ed3d2cf88f35d03e27034e7995a280e3548fdce2bc6b221b75410f0f4"
+    );
     // Determinism across invocations.
     let second = render_graphical_menu_for_physical(&view, 800, 1280, rotation).unwrap();
     assert_eq!(sha256_hex(&physical.sha256()), sha256_hex(&second.sha256()));
@@ -245,6 +247,10 @@ fn snapshot_1920x1080_external_landscape_monitor() {
     assert_eq!(physical.sha256(), direct.sha256());
     assert_ne!(physical.pixel_at(8, 8), physical.pixel_at(1910, 1070));
 
+    assert_eq!(
+        sha256_hex(&physical.sha256()),
+        "4e52ebe0050d7537506d3ea77f60594c86ff4c2150a2bf05ff665213cb956ff2"
+    );
     // Toggle BootNext off on entry #1 must visibly change the framebuffer.
     let mut no_bootnext = view.clone();
     no_bootnext.entries[1].bootnext_enabled = false;
@@ -315,6 +321,10 @@ fn snapshot_ascii_emergency_fallback_renders_text_and_rotated_framebuffer_withou
     let moved_surface = render_ascii_emergency_surface(&moved, 1280, 800).unwrap();
     assert_ne!(landscape.sha256(), moved_surface.sha256());
 
+    assert_eq!(
+        sha256_hex(&landscape.sha256()),
+        "49bd30f4dc0c753eac15b737879b58ed11818c8631154365a0e27e52e1965378"
+    );
     // Deterministic repeat render.
     let repeat = render_ascii_emergency_surface(&menu, 1280, 800).unwrap();
     assert_eq!(landscape.sha256(), repeat.sha256());
@@ -330,4 +340,31 @@ fn snapshot_ascii_emergency_fallback_renders_text_and_rotated_framebuffer_withou
     let empty_text = render_ascii_emergency_text(&empty).join("\n");
     assert!(empty_text.contains("No Boot Targets"));
     assert!(render_ascii_emergency_surface(&empty, 800, 600).is_some());
+}
+
+#[cfg(feature = "backend-tiny-skia")]
+#[test]
+fn bios_action_and_unconfirmed_boot_reason_are_visible_at_800p() {
+    let mut view = sample_menu_view();
+    view.action_bar = boot_render::DEFAULT_ACTION_BAR.into();
+    view.banner = Some(MenuBanner {
+        level: BannerLevel::Warning,
+        text: "Auto-boot paused: SteamOS did not confirm last boot".into(),
+    });
+    let render = |v: &MenuView| {
+        render_graphical_menu_for_physical(v, 1280, 800, PanelRotation::Deg0).unwrap()
+    };
+    let expected = render(&view);
+    let mut missing = view.clone();
+    missing.action_bar = missing.action_bar.replace("[F2] BIOS", "         ");
+    assert!(
+        expected.pixels() != render(&missing).pixels(),
+        "BIOS hint was clipped"
+    );
+    view.banner.as_mut().unwrap().text.pop();
+    view.banner.as_mut().unwrap().text.push(' ');
+    assert!(
+        expected.pixels() != render(&view).pixels(),
+        "last word of reason was clipped"
+    );
 }

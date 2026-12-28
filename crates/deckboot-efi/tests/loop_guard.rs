@@ -169,6 +169,7 @@ fn guarded_target_arms_state_bin_pauses_on_unconfirmed_reboot_and_resumes_after_
             assert_eq!(target_display, "SteamOS");
             assert_eq!(consecutive_unconfirmed, 1);
             assert!(banner.contains("SteamOS"));
+            assert!(boot_render::font::measure_text_width(&banner, 2) <= 1056);
             assert_eq!(disarmed.status, BootLoopStateStatus::PausedAfterFailure);
         }
         other => panic!("expected unconfirmed pause decision, got {other:?}"),
@@ -621,4 +622,40 @@ fn auto_countdown_guarded_launch_writes_esp_state_bin_only_with_zero_nvram_write
     assert_eq!(exec_backend.nvram_write_count, 0);
     assert!(exec_backend.volatile_write_count > 0);
     assert_eq!(exec_backend.started_images, 1);
+}
+
+#[test]
+fn startup_guard_keeps_missing_or_ambiguous_default_manual() {
+    for key in ["absent", "Duplicate"] {
+        let mut report = sample_report();
+        for t in &mut report.targets {
+            t.label = "Duplicate".into();
+        }
+        let cfg = BootConfig {
+            default_target: Some(key.into()),
+            timeout_secs: 1,
+            ..Default::default()
+        };
+        let mut controller = MenuController::new(LoadedConfig::Graphical(cfg), report, true);
+        let mut session = LoopGuardSession::new();
+        let mut backend = MemoryStateBackend::missing();
+        assert!(matches!(
+            session.apply_startup(&mut backend, &mut controller, false, None),
+            StartupGuardDecision::StayInMenu {
+                warning_banner: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(
+            session.on_countdown_tick(&mut backend, &mut controller),
+            GuardedMenuStep::None
+        );
+        assert!(matches!(
+            session.on_input(&mut backend, &mut controller, MenuInputEvent::Confirm),
+            GuardedMenuStep::LaunchBootTarget {
+                triggered_by_countdown: false,
+                ..
+            }
+        ));
+    }
 }

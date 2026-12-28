@@ -222,6 +222,25 @@ fn windows_esp_volume_selection_accepts_gpt_esp_and_strictly_rejects_steamos_ab_
         drive_type: Some(WIN32_DRIVE_FIXED),
     };
 
+    for drive_type in [None, Some(0)] {
+        assert!(
+            convert_windows_volume(&RawWindowsVolumeInfo {
+                drive_type,
+                ..valid_esp.clone()
+            })
+            .is_err()
+        );
+    }
+    for bytes_per_sector in [0, 1, 256] {
+        assert!(
+            convert_windows_volume(&RawWindowsVolumeInfo {
+                bytes_per_sector,
+                ..valid_esp.clone()
+            })
+            .is_err()
+        );
+    }
+
     // SteamOS efi-A: Basic Data GUID on real Steam Deck
     let steamos_efi_a_basic = RawWindowsVolumeInfo {
         volume_guid_path: r"\\?\Volume{05020993-4754-4ec2-bc88-8d8a4379849e}\".to_string(),
@@ -607,7 +626,7 @@ fn windows_cli_parser_covers_all_whitelisted_subcommands_and_rejects_unknown_fla
 fn minimal_valid_uefi_pe(tag: &[u8]) -> Vec<u8> {
     let pe_offset: usize = 0x80;
     let opt_hdr_offset = pe_offset + 24;
-    let total_len = (opt_hdr_offset + 0x70 + tag.len()).max(512);
+    let total_len = (0x200 + tag.len()).max(1024);
     let mut buf = vec![0u8; total_len];
     buf[0..2].copy_from_slice(b"MZ");
     buf[0x3C..0x40].copy_from_slice(&(pe_offset as u32).to_le_bytes());
@@ -616,7 +635,18 @@ fn minimal_valid_uefi_pe(tag: &[u8]) -> Vec<u8> {
     buf[pe_offset + 20..pe_offset + 22].copy_from_slice(&0x0070u16.to_le_bytes());
     buf[opt_hdr_offset..opt_hdr_offset + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
     buf[opt_hdr_offset + 68..opt_hdr_offset + 70].copy_from_slice(&10u16.to_le_bytes());
-    buf[opt_hdr_offset + 0x70..opt_hdr_offset + 0x70 + tag.len()].copy_from_slice(tag);
+    buf[pe_offset + 6] = 1;
+    buf[pe_offset + 22] = 2;
+    buf[opt_hdr_offset + 16..opt_hdr_offset + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[opt_hdr_offset + 56..opt_hdr_offset + 60].copy_from_slice(&0x2000u32.to_le_bytes());
+    buf[opt_hdr_offset + 60..opt_hdr_offset + 64].copy_from_slice(&0x200u32.to_le_bytes());
+    let section = opt_hdr_offset + 0x70;
+    buf[section..section + 5].copy_from_slice(b".text");
+    buf[section + 12..section + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[section + 16..section + 20].copy_from_slice(&512u32.to_le_bytes());
+    buf[section + 20..section + 24].copy_from_slice(&512u32.to_le_bytes());
+    buf[section + 36..section + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+    buf[0x200..0x200 + tag.len()].copy_from_slice(tag);
     buf
 }
 
@@ -775,6 +805,7 @@ impl FirmwareBackend for MockWindowsFirmware {
 }
 
 struct MockWindowsService {
+    schedule_on_reboot: Mutex<bool>,
     base_dir: PathBuf,
     task_state: Mutex<TaskState>,
     registered_spec: Mutex<Option<BootGuardTaskSpec>>,
@@ -785,6 +816,7 @@ impl MockWindowsService {
     fn new(base_dir: PathBuf, timeline: Arc<Mutex<Vec<String>>>) -> Self {
         Self {
             base_dir,
+            schedule_on_reboot: Mutex::new(false),
             task_state: Mutex::new(TaskState::Absent),
             registered_spec: Mutex::new(None),
             timeline,
@@ -891,6 +923,8 @@ impl ServiceBackend for MockWindowsService {
         self.apply_ops(ops)?;
         *self.task_state.lock().unwrap() = next_state;
         Ok(BootGuardReport {
+            config_synced: false,
+            warning: None,
             enabled,
             unit_name: WINDOWS_TASK_FULL_PATH.to_string(),
         })
@@ -919,6 +953,8 @@ impl ServiceBackend for MockWindowsService {
             let _ = fs::remove_file(self.base_dir.join(WINDOWS_HELPER_EXE_NAME));
             let _ = fs::remove_dir_all(self.base_dir.join("state"));
             (false, true)
+        } else if *self.schedule_on_reboot.lock().unwrap() {
+            (false, false)
         } else if self.base_dir.exists() {
             fs::remove_dir_all(&self.base_dir).map_err(|e| HelperError::ServiceIo {
                 detail: e.to_string(),
@@ -929,6 +965,7 @@ impl ServiceBackend for MockWindowsService {
         };
 
         Ok(RemovedServiceInfo {
+            cleanup_pending_reboot: *self.schedule_on_reboot.lock().unwrap(),
             removed_units: if had_task {
                 vec![WINDOWS_TASK_FULL_PATH.to_string()]
             } else {
@@ -1011,7 +1048,7 @@ fn setup_dual_boot_windows_env(tmp: &TempDir) -> (MockWindowsPlatform, PathBuf, 
 
     fs::write(
         esp_root.join("EFI/Microsoft/Boot/bootmgfw.efi"),
-        b"WINDOWS_BOOTMGFW_NATIVE",
+        minimal_valid_uefi_pe(b"WINDOWS_BOOTMGFW_NATIVE"),
     )
     .unwrap();
     fs::write(
@@ -1182,7 +1219,7 @@ fn windows_helper_full_lifecycle_zero_overwrite_boot_guard_toggle_and_safe_resto
     let tmp = TempDir::new().unwrap();
     let (platform, esp_root, staged_efi) = setup_dual_boot_windows_env(&tmp);
 
-    let h_bootmgfw = sha256_hex(b"WINDOWS_BOOTMGFW_NATIVE");
+    let h_bootmgfw = sha256_hex(&minimal_valid_uefi_pe(b"WINDOWS_BOOTMGFW_NATIVE"));
     let h_steamcl = sha256_hex(b"STEAMOS_STEAMCL_NATIVE");
     let h_bootx64 = sha256_hex(b"FALLBACK_BOOTX64");
 
@@ -1574,4 +1611,117 @@ fn windows_guard_confirms_a_bootnext_target_only_when_bootcurrent_is_windows() {
             .status,
         boot_config::BootLoopStateStatus::Confirmed
     );
+}
+
+#[test]
+fn windows_preflight_does_not_promote_another_esp_when_same_disk_metadata_is_uncertain() {
+    for reverse in [false, true] {
+        for drive_type in [None, Some(0), Some(WIN32_DRIVE_FIXED)] {
+            let temp = TempDir::new().unwrap();
+            let (platform, _, _) = setup_dual_boot_windows_env(&temp);
+            {
+                let mut raw = platform.probe.raw_volumes.lock().unwrap();
+                let mut other = raw[1].clone();
+                other.drive_type = drive_type;
+                other.partition_guid = Some("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into());
+                other.volume_guid_path =
+                    r"\\?\Volume{aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee}\".into();
+                other.partition_number = 4;
+                other.read_only = true;
+                raw.push(other);
+                if reverse {
+                    raw.reverse();
+                }
+            }
+            let preflight = HelperCore::new(platform).preflight().unwrap();
+            assert!(!preflight.ok && preflight.host_esp.is_none());
+        }
+    }
+}
+
+#[test]
+fn windows_deferred_uninstall_distinguishes_pending_reboot_in_reply_and_audit() {
+    let tmp = TempDir::new().unwrap();
+    let (platform, _, staged_efi) = setup_dual_boot_windows_env(&tmp);
+    let core = HelperCore::new(platform);
+    core.install(InstallRequest {
+        efi_source_path: staged_efi.to_string_lossy().into_owned(),
+        enable_boot_guard: true,
+        initial_config_toml: None,
+    })
+    .unwrap();
+    *core.platform().service.schedule_on_reboot.lock().unwrap() = true;
+    let report = core
+        .uninstall(UninstallRequest {
+            keep_snapshots: false,
+        })
+        .unwrap();
+    assert!(!report.removed_helper_dir);
+    assert!(core.platform().service.base_dir.exists());
+    assert_eq!(
+        serde_json::to_value(&report).unwrap()["cleanup_pending_reboot"],
+        true
+    );
+    let audit = core.read_audit_log(Some(1)).unwrap();
+    assert!(
+        audit.records[0]
+            .changes
+            .iter()
+            .any(|line| line.contains("cleanup_pending_reboot=true"))
+    );
+}
+
+#[test]
+fn system_task_never_uses_environment_expansion_or_ambiguous_program_data() {
+    for invalid in [
+        r"C:\Temp\%USERPROFILE%",
+        r"C:\ProgramData:alias",
+        r"C:\ProgramData.",
+        r"C:\ProgramData \folder",
+        r"C:\\ProgramData",
+        r"C:\",
+    ] {
+        assert!(resolve_program_data_paths(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn enabling_guard_replaces_an_unverified_registered_action_with_the_known_helper() {
+    let exe = r"C:\ProgramData\DeckBoot\deckboot-helper.exe";
+    let (ops, _) = plan_task_toggle(TaskState::Registered { enabled: false }, exe, true).unwrap();
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op,TaskLifecycleOp::RegisterTask(spec)
+        if spec.exec_path == exe && spec.enabled && spec.exec_arguments=="boot-guard"))
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_scheduler_refuses_a_preexisting_non_directory_install_root() {
+    use deckboot_helper::windows::WindowsTaskSchedulerBackend;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("DeckBoot");
+    fs::write(&root, b"foreign").unwrap();
+    let backend = WindowsTaskSchedulerBackend::with_program_data_root(tmp.path().to_str().unwrap());
+    assert!(backend.install_paths().is_err());
+    assert_eq!(fs::read(&root).unwrap(), b"foreign");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_efi_source_requires_a_bounded_regular_file() {
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("staged.efi");
+    let payload = minimal_valid_uefi_pe(b"source");
+    fs::write(&source, &payload).unwrap();
+    let probe = deckboot_helper::windows::WindowsEspProbe::new();
+    let read = || probe.read_source_efi(source.to_str().unwrap());
+    assert_eq!(read().unwrap(), payload);
+    assert!(probe.read_source_efi(tmp.path().to_str().unwrap()).is_err());
+    fs::File::create(&source)
+        .unwrap()
+        .set_len(deckboot_helper::MAX_EFI_BYTES as u64 + 1)
+        .unwrap();
+    assert!(read().is_err());
 }

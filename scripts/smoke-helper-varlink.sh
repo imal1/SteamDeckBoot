@@ -12,10 +12,13 @@ fi
 
 cd "$REPO_ROOT"
 
-HELPER_BIN="${REPO_ROOT}/target/debug/deckboot-helper"
-if [ ! -x "$HELPER_BIN" ]; then
-  cargo build -p deckboot-helper
-fi
+TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+HELPER_BIN="${TARGET_DIR}/debug/deckboot-helper"
+cargo build -p deckboot-helper
+cargo build --target x86_64-unknown-uefi -p deckboot-efi --bin deckboot
+cargo build --target x86_64-unknown-uefi -p deckboot-efi --bin smoke-chainload-target --features smoke-chainload-target
+PRODUCTION_EFI="${TARGET_DIR}/x86_64-unknown-uefi/debug/deckboot.efi"
+NATIVE_EFI="${TARGET_DIR}/x86_64-unknown-uefi/debug/smoke-chainload-target.efi"
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/deckboot-helper-smoke.XXXXXX")"
 HELPER_PID=""
@@ -47,14 +50,13 @@ printf 'ORIGINAL_BOOTMGFW_SMOKE_PAYLOAD' > "${SANDBOX}/esp/EFI/Microsoft/Boot/bo
 
 # Seed sandbox efivars (SecureBoot=0, Boot0001=SteamOS, BootOrder=[0x0001]) and staged PE32+ EFI
 STAGED_EFI="${TMP_DIR}/deckboot.efi"
-if [ -f "${REPO_ROOT}/target/x86_64-unknown-uefi/debug/deckboot.efi" ]; then
-  cp "${REPO_ROOT}/target/x86_64-unknown-uefi/debug/deckboot.efi" "${STAGED_EFI}"
-fi
+cp "${PRODUCTION_EFI}" "${STAGED_EFI}"
+cp "${NATIVE_EFI}" "${SANDBOX}/esp/EFI/steamos/steamcl.efi"
 
-python3 - "${SANDBOX}/efivars" "${STAGED_EFI}" "${SANDBOX}/esp/EFI/steamos/steamcl.efi" <<'PY'
+python3 - "${SANDBOX}/efivars" <<'PY'
 import os, struct, sys, uuid
 
-efivars_dir, staged_efi, steamcl_path = sys.argv[1], sys.argv[2], sys.argv[3]
+efivars_dir = sys.argv[1]
 GLOBAL_GUID = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
 BS_RT = 0x00000006
 NV_BS_RT = 0x00000007
@@ -62,24 +64,6 @@ NV_BS_RT = 0x00000007
 def write_var(name, attrs, payload):
     with open(os.path.join(efivars_dir, f"{name}-{GLOBAL_GUID}"), "wb") as f:
         f.write(struct.pack("<I", attrs) + payload)
-
-def make_valid_uefi_pe(tag: bytes) -> bytes:
-    buf = bytearray(512)
-    pe_off = 0x80
-    opt_off = pe_off + 24
-    buf[0:2] = b"MZ"
-    struct.pack_into("<I", buf, 0x3C, pe_off)
-    buf[pe_off:pe_off+4] = b"PE\0\0"
-    struct.pack_into("<H", buf, pe_off + 4, 0x8664)
-    struct.pack_into("<H", buf, pe_off + 20, 0x0070)
-    struct.pack_into("<H", buf, opt_off, 0x020B)
-    struct.pack_into("<H", buf, opt_off + 68, 10)
-    buf[opt_off + 0x70:opt_off + 0x70 + len(tag)] = tag
-    return bytes(buf)
-
-# Plant valid PE32+ SteamOS steamcl.efi for RepairSteamOsEntry & zero-overwrite verification
-with open(steamcl_path, "wb") as f:
-    f.write(make_valid_uefi_pe(b"ORIGINAL_STEAMCL_SMOKE_PE32"))
 
 # SecureBoot = 0 (disabled)
 write_var("SecureBoot", BS_RT, b"\x00")
@@ -98,10 +82,6 @@ write_var("Boot0001", NV_BS_RT, boot0001)
 # BootOrder = [0x0001]
 write_var("BootOrder", NV_BS_RT, struct.pack("<H", 0x0001))
 
-# Fallback minimal valid x86_64 UEFI PE32+ image if target/x86_64-unknown-uefi/debug/deckboot.efi absent
-if not os.path.exists(staged_efi):
-    with open(staged_efi, "wb") as f:
-        f.write(make_valid_uefi_pe(b"FALLBACK_DECKBOOT_SMOKE"))
 PY
 
 HASH_BOOTX64_BEFORE="$(sha256sum "${SANDBOX}/esp/EFI/BOOT/BOOTX64.EFI" | awk '{print $1}')"
@@ -151,7 +131,7 @@ CONFIG_OUT="$("${VARLINKCTL}" call "${SOCK_ADDR}" io.deckboot.Helper.WriteConfig
 echo "Install: ${INSTALL_OUT}"
 echo "WriteConfig: ${CONFIG_OUT}"
 
-[ -f "${SANDBOX}/esp/EFI/deckboot/deckboot.efi" ]
+cmp "${PRODUCTION_EFI}" "${SANDBOX}/esp/EFI/deckboot/deckboot.efi"
 [ -f "${SANDBOX}/esp/EFI/deckboot/deckboot.toml" ]
 
 echo "==> [5/8] varlinkctl call CreateSnapshot, ListSnapshots, RollbackSnapshot & ReadAuditLog"
@@ -227,7 +207,14 @@ HASH_BOOTMGFW_AFTER="$(sha256sum "${SANDBOX}/esp/EFI/Microsoft/Boot/bootmgfw.efi
 [ "${HASH_STEAMCL_BEFORE}" = "${HASH_STEAMCL_AFTER}" ]
 [ "${HASH_BOOTMGFW_BEFORE}" = "${HASH_BOOTMGFW_AFTER}" ]
 
-kill -TERM "${HELPER_PID}"
+for _ in $(seq 1 100); do
+  kill -0 "${HELPER_PID}" 2>/dev/null || break
+  sleep 0.05
+done
+if kill -0 "${HELPER_PID}" 2>/dev/null; then
+  echo "Uninstall reply arrived but the service did not exit" >&2
+  exit 1
+fi
 wait "${HELPER_PID}"
 HELPER_PID=""
 

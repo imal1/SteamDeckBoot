@@ -3,6 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+# Feature-specific smoke binaries must never replace the production EFI.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/smoke-${0##*/}"
 
 usage() {
   cat <<'EOF'
@@ -11,10 +13,10 @@ Usage: scripts/smoke-chainload.sh [options]
 Runs end-to-end QEMU/OVMF verification for Ticket #6:
   Scenario A (Chainload + Error Recovery + Volatile Handoff + Ephemeral Single-Slot Cycle):
     - Boots deckboot.efi (--features smoke-chainload) on an internal NVMe GPT ESP containing
-      \EFI\Linux\test-target.efi (smoke-chainload-target.efi)
+      \EFI\Test\grubx64.efi (smoke-chainload-target.efi)
     - Verifies single-slot Ephemeral Boot Slot allocation, reuse, BootOrder isolation & cleanup
     - Verifies synchronous Chainload error recovery on missing target (no hang/panic)
-    - Executes live Chainload Path via complete DevicePath into \EFI\Linux\test-target.efi
+    - Executes live Chainload Path via complete DevicePath into \EFI\Test\grubx64.efi
     - Inside smoke-chainload-target.efi, validates all UAPI & DeckBoot volatile Boot Handoff
       Metadata variables exist with NON_VOLATILE=false (zero NVRAM flash wear)
 
@@ -200,8 +202,8 @@ cargo build \
   --features smoke-chainload-target \
   "${PROFILE_FLAGS[@]}"
 
-DECKBOOT_EFI="${REPO_ROOT}/target/x86_64-unknown-uefi/${PROFILE}/deckboot.efi"
-TARGET_EFI="${REPO_ROOT}/target/x86_64-unknown-uefi/${PROFILE}/smoke-chainload-target.efi"
+DECKBOOT_EFI="${CARGO_TARGET_DIR}/x86_64-unknown-uefi/${PROFILE}/deckboot.efi"
+TARGET_EFI="${CARGO_TARGET_DIR}/x86_64-unknown-uefi/${PROFILE}/smoke-chainload-target.efi"
 
 if [ ! -r "$DECKBOOT_EFI" ] || [ ! -r "$TARGET_EFI" ]; then
   echo "smoke-chainload: missing built EFI binaries" >&2
@@ -354,15 +356,15 @@ def mib_for(*paths: str) -> int:
     return max(8, (total + 1024 * 1024 - 1) // (1024 * 1024) * 2 + 4)
 
 
-# Scenario A disk: ESP with deckboot.efi + \EFI\Linux\test-target.efi
+# Scenario A disk: ESP with deckboot.efi + \EFI\Test\grubx64.efi
 esp_a = make_fat_partition(
     "esp_a",
     mib_for(deckboot_efi, target_efi),
     "ESP",
-    ["/EFI", "/EFI/BOOT", "/EFI/Linux"],
+    ["/EFI", "/EFI/BOOT", "/EFI/Test"],
     [
         (deckboot_efi, "/EFI/BOOT/BOOTX64.EFI"),
-        (target_efi, "/EFI/Linux/test-target.efi"),
+        (target_efi, "/EFI/Test/grubx64.efi"),
     ],
 )
 build_gpt_disk(

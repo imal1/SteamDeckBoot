@@ -23,7 +23,7 @@ use tokio::sync::oneshot;
 fn minimal_valid_uefi_pe(tag: &[u8]) -> Vec<u8> {
     let pe_offset: usize = 0x80;
     let opt_hdr_offset = pe_offset + 24;
-    let total_len = (opt_hdr_offset + 0x70 + tag.len()).max(512);
+    let total_len = (0x200 + tag.len()).max(1024);
     let mut buf = vec![0u8; total_len];
     buf[0..2].copy_from_slice(b"MZ");
     buf[0x3C..0x40].copy_from_slice(&(pe_offset as u32).to_le_bytes());
@@ -32,7 +32,18 @@ fn minimal_valid_uefi_pe(tag: &[u8]) -> Vec<u8> {
     buf[pe_offset + 20..pe_offset + 22].copy_from_slice(&0x0070u16.to_le_bytes());
     buf[opt_hdr_offset..opt_hdr_offset + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
     buf[opt_hdr_offset + 68..opt_hdr_offset + 70].copy_from_slice(&10u16.to_le_bytes());
-    buf[opt_hdr_offset + 0x70..opt_hdr_offset + 0x70 + tag.len()].copy_from_slice(tag);
+    buf[pe_offset + 6] = 1;
+    buf[pe_offset + 22] = 2;
+    buf[opt_hdr_offset + 16..opt_hdr_offset + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[opt_hdr_offset + 56..opt_hdr_offset + 60].copy_from_slice(&0x2000u32.to_le_bytes());
+    buf[opt_hdr_offset + 60..opt_hdr_offset + 64].copy_from_slice(&0x200u32.to_le_bytes());
+    let section = opt_hdr_offset + 0x70;
+    buf[section..section + 5].copy_from_slice(b".text");
+    buf[section + 12..section + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[section + 16..section + 20].copy_from_slice(&512u32.to_le_bytes());
+    buf[section + 20..section + 24].copy_from_slice(&512u32.to_le_bytes());
+    buf[section + 36..section + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+    buf[0x200..0x200 + tag.len()].copy_from_slice(tag);
     buf
 }
 
@@ -51,7 +62,11 @@ fn seed_sandbox(tmp: &Path) -> (SandboxConfig, std::path::PathBuf) {
     fs::create_dir_all(esp.join("EFI/BOOT")).unwrap();
     fs::create_dir_all(esp.join("EFI/steamos")).unwrap();
     fs::write(esp.join("EFI/BOOT/BOOTX64.EFI"), b"UNMODIFIED_BOOTX64").unwrap();
-    fs::write(esp.join("EFI/steamos/steamcl.efi"), b"UNMODIFIED_STEAMCL").unwrap();
+    fs::write(
+        esp.join("EFI/steamos/steamcl.efi"),
+        minimal_valid_uefi_pe(b"UNMODIFIED_STEAMCL"),
+    )
+    .unwrap();
 
     write_efivar(
         &sandbox.efivars_dir(),
@@ -258,9 +273,20 @@ fn varlink_server_introspection_and_lifecycle_round_trip_with_varlinkctl() {
     );
     assert_eq!(
         sha256_hex(&fs::read(sandbox.esp_dir().join("EFI/steamos/steamcl.efi")).unwrap()),
-        sha256_hex(b"UNMODIFIED_STEAMCL")
+        sha256_hex(&minimal_valid_uefi_pe(b"UNMODIFIED_STEAMCL"))
     );
 
+    // The complete reply and audit must survive self-uninstall without an external signal.
+    for _ in 0..100 {
+        if server_thread.is_finished() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        server_thread.is_finished(),
+        "uninstalled service remained available"
+    );
     let _ = tx.send(());
     server_thread.join().unwrap();
 }
@@ -291,9 +317,14 @@ fn varlink_server_denies_unauthorized_peer_via_so_peercred() {
             .unwrap();
         rt.block_on(async move {
             let listener = bind_unix_listener(&sock_for_thread).unwrap();
-            serve_varlink_with_shutdown(listener, service, None, async move {
-                let _ = rx.await;
-            })
+            serve_varlink_with_shutdown(
+                listener,
+                service,
+                Some(Duration::from_millis(1600)),
+                async move {
+                    let _ = rx.await;
+                },
+            )
             .await
             .unwrap();
         });
@@ -318,6 +349,7 @@ fn varlink_server_denies_unauthorized_peer_via_so_peercred() {
         "expected PermissionDenied error from varlinkctl, got: {stderr}"
     );
 
+    std::thread::sleep(Duration::from_millis(900));
     // Also verify the exact Varlink wire error identifier directly over the Unix stream socket.
     {
         use std::io::{Read, Write};
@@ -335,6 +367,16 @@ fn varlink_server_denies_unauthorized_peer_via_so_peercred() {
         assert_eq!(wire["error"], "org.varlink.service.PermissionDenied");
     }
 
+    for _ in 0..120 {
+        if server_thread.is_finished() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        server_thread.is_finished(),
+        "denied calls extended service lifetime"
+    );
     let _ = tx.send(());
     server_thread.join().unwrap();
 }
@@ -524,6 +566,13 @@ fn varlink_server_diagnostics_boot_guard_repair_snapshots_and_audit_via_varlinkc
         boot_config::handoff::DECKBOOT_VAR_TARGET_ID,
         EFI_VARIABLE_VOLATILE_BS_RT,
         &boot_config::boot_option::encode_utf16le_nul(target),
+    );
+    write_efivar(
+        &sandbox.efivars_dir(),
+        boot_config::handoff::DECKBOOT_HANDOFF_VENDOR_GUID_STR,
+        boot_config::handoff::DECKBOOT_VAR_SOURCE,
+        EFI_VARIABLE_VOLATILE_BS_RT,
+        &boot_config::boot_option::encode_utf16le_nul("chainload"),
     );
     let bg = run_varlinkctl(&["call", &sock_addr, "io.deckboot.Helper.RunBootGuard", "{}"]);
     assert!(

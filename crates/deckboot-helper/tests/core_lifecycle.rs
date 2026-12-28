@@ -18,7 +18,7 @@ use deckboot_helper::{
 fn minimal_valid_uefi_pe(extra_payload: &[u8]) -> Vec<u8> {
     let pe_offset: usize = 0x80;
     let opt_hdr_offset = pe_offset + 24;
-    let total_len = (opt_hdr_offset + 0x70 + extra_payload.len()).max(512);
+    let total_len = (0x200 + extra_payload.len()).max(1024);
     let mut buf = vec![0u8; total_len];
     // DOS header
     buf[0..2].copy_from_slice(b"MZ");
@@ -31,8 +31,18 @@ fn minimal_valid_uefi_pe(extra_payload: &[u8]) -> Vec<u8> {
     // Optional Header PE32+: Magic = 0x020B, Subsystem (offset +68) = 10 (EFI Application)
     buf[opt_hdr_offset..opt_hdr_offset + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
     buf[opt_hdr_offset + 68..opt_hdr_offset + 70].copy_from_slice(&10u16.to_le_bytes());
-    let payload_start = opt_hdr_offset + 0x70;
-    buf[payload_start..payload_start + extra_payload.len()].copy_from_slice(extra_payload);
+    buf[pe_offset + 6] = 1;
+    buf[pe_offset + 22] = 2;
+    buf[opt_hdr_offset + 16..opt_hdr_offset + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[opt_hdr_offset + 56..opt_hdr_offset + 60].copy_from_slice(&0x2000u32.to_le_bytes());
+    buf[opt_hdr_offset + 60..opt_hdr_offset + 64].copy_from_slice(&0x200u32.to_le_bytes());
+    let section = opt_hdr_offset + 0x70;
+    buf[section..section + 5].copy_from_slice(b".text");
+    buf[section + 12..section + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[section + 16..section + 20].copy_from_slice(&512u32.to_le_bytes());
+    buf[section + 20..section + 24].copy_from_slice(&512u32.to_le_bytes());
+    buf[section + 36..section + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+    buf[0x200..0x200 + extra_payload.len()].copy_from_slice(extra_payload);
     buf
 }
 
@@ -41,6 +51,7 @@ struct RecordingFirmware {
     vars: Mutex<BTreeMap<(String, String), EfiVarRecord>>,
     ops: Mutex<Vec<String>>,
     fail_boot_order_write: Mutex<bool>,
+    ignore_boot_order_write: bool,
 }
 
 impl RecordingFirmware {
@@ -120,6 +131,9 @@ impl FirmwareBackend for RecordingFirmware {
             });
         }
         self.ops.lock().unwrap().push(format!("fw:write:{name}"));
+        if name == "BootOrder" && self.ignore_boot_order_write {
+            return Ok(());
+        }
         self.vars.lock().unwrap().insert(
             (guid.to_ascii_lowercase(), name.to_string()),
             EfiVarRecord {
@@ -156,11 +170,25 @@ impl FirmwareBackend for RecordingFirmware {
 
 #[derive(Default)]
 struct RecordingEsp {
+    native: Mutex<BTreeMap<String, Vec<u8>>>,
     files: Mutex<BTreeMap<String, Vec<u8>>>,
     ops: Mutex<Vec<String>>,
 }
 
 impl EspBackend for RecordingEsp {
+    fn read_esp_file_readonly(
+        &self,
+        _esp: &HostEspCandidate,
+        rel_path: &str,
+    ) -> Result<Option<Vec<u8>>, HelperError> {
+        Ok(self
+            .native
+            .lock()
+            .unwrap()
+            .get(&rel_path.to_ascii_lowercase())
+            .cloned())
+    }
+
     fn read_deckboot_file(
         &self,
         _esp: &HostEspCandidate,
@@ -250,6 +278,8 @@ impl ServiceBackend for RecordingService {
             .push(format!("svc:set_guard:{enabled}"));
         *self.guard_enabled.lock().unwrap() = enabled;
         Ok(BootGuardReport {
+            config_synced: false,
+            warning: None,
             enabled,
             unit_name: "deckboot-guard.service".to_string(),
         })
@@ -271,6 +301,7 @@ impl ServiceBackend for RecordingService {
         *self.guard_enabled.lock().unwrap() = false;
         *self.last_keep_snapshots.lock().unwrap() = Some(keep_snapshots);
         Ok(RemovedServiceInfo {
+            cleanup_pending_reboot: false,
             removed_units: vec![
                 "deckboot-guard.service".to_string(),
                 "deckboot-helper.socket".to_string(),
@@ -387,6 +418,10 @@ fn setup_steam_deck_platform() -> SharedLogPlatform {
         &EfiLoadOption::new_active("EFI DVD/CDROM", vec![0x7F, 0xFF, 0x04, 0x00], vec![]),
     );
     p.firmware.set_boot_order(&[0x0001, 0x0000, 0x2001, 0x2002]);
+    p.esp.native.lock().unwrap().insert(
+        "efi/steamos/steamcl.efi".into(),
+        minimal_valid_uefi_pe(b"native"),
+    );
     p
 }
 
@@ -743,4 +778,104 @@ fn uninstall_restores_native_boot_order_before_deleting_deckboot_and_aborts_if_b
         *core.platform().service.last_keep_snapshots.lock().unwrap(),
         Some(true)
     );
+}
+
+#[test]
+fn rejects_efi_images_without_a_backed_executable_entry() {
+    let good = minimal_valid_uefi_pe(b"deckboot");
+    for (offset, len) in [(0x86, 2), (0x98 + 16, 4), (0x108 + 36, 4)] {
+        let mut img = good.clone();
+        img[offset..offset + len].fill(0);
+        assert!(
+            deckboot_helper::validate_uefi_pe32_plus(&img).is_err(),
+            "offset {offset}"
+        );
+    }
+    assert!(deckboot_helper::validate_uefi_pe32_plus(&good[..good.len() - 1]).is_err());
+    deckboot_helper::validate_uefi_pe32_plus(&good).unwrap();
+}
+
+#[test]
+fn install_skips_persistent_references_and_filters_ephemeral_entries() {
+    let p = setup_steam_deck_platform();
+    p.firmware
+        .set_boot_entry(0x80, &EfiLoadOption::new_ephemeral(vec![0x7F, 0xFF, 4, 0]));
+    p.firmware.set_boot_order(&[1, 0, 2, 0x80]);
+    p.firmware.set(
+        EFI_GLOBAL_VARIABLE_GUID_STR,
+        "BootNext",
+        EFI_VARIABLE_NV_BS_RT,
+        3u16.to_le_bytes().to_vec(),
+    );
+    let report = HelperCore::new(p)
+        .install(InstallRequest {
+            efi_source_path: "/tmp/deckboot.efi".into(),
+            enable_boot_guard: true,
+            initial_config_toml: None,
+        })
+        .unwrap();
+    assert_eq!(report.deckboot_boot_num, 4);
+    assert_eq!(report.boot_order, vec![4, 1, 0, 2]);
+}
+
+#[test]
+fn uninstall_requires_verified_host_native_loader_and_readback_before_deleting() {
+    for fault in [
+        "missing",
+        "truncated",
+        "other-gpt",
+        "other-number",
+        "tool",
+        "inactive",
+        "ambiguous",
+        "readback",
+    ] {
+        let mut p = setup_steam_deck_platform();
+        let mut option = os_load_option("SteamOS", r"\EFI\steamos\steamcl.efi");
+        match fault {
+            "missing" => p.esp.native.lock().unwrap().clear(),
+            "truncated" => p
+                .esp
+                .native
+                .lock()
+                .unwrap()
+                .values_mut()
+                .next()
+                .unwrap()
+                .truncate(200),
+            "other-gpt" => option.file_path_list[24] ^= 1,
+            "other-number" => option.file_path_list[4] ^= 1,
+            "tool" => {
+                option = os_load_option("SteamOS", r"\EFI\tools\shellx64.efi");
+                p.esp.native.lock().unwrap().insert(
+                    "efi/tools/shellx64.efi".into(),
+                    minimal_valid_uefi_pe(b"tool"),
+                );
+            }
+            "inactive" => option.attributes = 0,
+            "ambiguous" => p.probe.candidates.lock().unwrap().push(valid_esp()),
+            "readback" => p.firmware.ignore_boot_order_write = true,
+            _ => unreachable!(),
+        }
+        p.firmware.set_boot_entry(1, &option);
+        p.firmware
+            .set_boot_entry(2, &os_load_option("DeckBoot", DECKBOOT_EFI_UEFI_PATH));
+        p.firmware.set_boot_order(&[2, 1]);
+        let core = HelperCore::new(p);
+        let err = core.uninstall(UninstallRequest {
+            keep_snapshots: false,
+        });
+        assert!(err.is_err(), "accepted {fault}");
+        let p = core.platform();
+        assert!(p.esp.ops.lock().unwrap().is_empty());
+        assert!(p.service.ops.lock().unwrap().is_empty());
+        assert!(
+            p.firmware
+                .ops
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|op| fault == "readback" && op == "fw:write:BootOrder")
+        );
+    }
 }

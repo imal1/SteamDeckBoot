@@ -100,6 +100,42 @@ pub fn render_ascii_emergency_text(menu: &AsciiEmergencyMenu) -> Vec<String> {
     lines
 }
 
+/// Hit-test the same visible row window used by the emergency renderer.
+#[must_use]
+pub fn ascii_row_hit_index(
+    total: usize,
+    selected: usize,
+    w: u32,
+    h: u32,
+    x: u32,
+    y: u32,
+) -> Option<usize> {
+    let large = w >= 1200 && h >= 720;
+    let margin = if large { 36 } else { 16 };
+    let (top, row, gap, footer, visible) = row_geometry(large, h);
+    if x < margin || x >= w.saturating_sub(margin) || y < top || y >= h.saturating_sub(footer) {
+        return None;
+    }
+    let offset = y - top;
+    let slot = (offset / (row + gap)) as usize;
+    let start = selected
+        .min(total.saturating_sub(1))
+        .saturating_add(1)
+        .saturating_sub(visible);
+    let index = start + slot;
+    (slot < visible && index < total && offset % (row + gap) < row).then_some(index)
+}
+
+fn row_geometry(large: bool, h: u32) -> (u32, u32, u32, u32, usize) {
+    let (top, row, gap, footer) = if large {
+        (152, 64, 12, 76)
+    } else {
+        (78, 32, 6, 40)
+    };
+    let visible = (h.saturating_sub(footer + 16 + top) / (row + gap)).max(1) as usize;
+    (top, row, gap, footer, visible)
+}
+
 /// Renders the zero-dependency ASCII emergency menu onto a logical `(logical_w, logical_h)`
 /// RGBA8888 [`FrameSurface`] using only the built-in 8x8 ASCII bitmap font.
 #[must_use]
@@ -168,12 +204,7 @@ pub fn render_ascii_emergency_surface(
     );
 
     // 3. Discovered Boot Targets list (windowed so large target counts never clip off-screen).
-    let list_top = reason_y + reason_h + (if scale >= 2 { 24 } else { 12 });
-    let footer_h = if scale >= 2 { 76u32 } else { 40u32 };
-    let list_bottom = logical_h.saturating_sub(footer_h + 16);
-    let row_h = if scale >= 2 { 64u32 } else { 32u32 };
-    let row_gap = if scale >= 2 { 12u32 } else { 6u32 };
-    let max_visible = ((list_bottom.saturating_sub(list_top)) / (row_h + row_gap)).max(1) as usize;
+    let (list_top, row_h, row_gap, footer_h, max_visible) = row_geometry(scale >= 2, logical_h);
 
     if menu.entries.is_empty() {
         draw_text_clipped(

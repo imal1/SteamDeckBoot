@@ -57,6 +57,9 @@ pub enum DiagnosticCode {
     // --- High-risk (`RequiresConfirmation`) checks — NEVER silently healed ---
     /// SteamOS `steamcl.efi` Firmware Boot Entry is missing from NVRAM.
     SteamosEntryMissing,
+    SteamosLoaderMissingOrCorrupt,
+    SteamosLoaderUnreadable,
+    AbSlotUnreadable,
     /// `<host_esp>/EFI/deckboot/deckboot.efi` is missing, fails PE32+ validation, or mismatches recorded SHA-256.
     DeckBootEfiMissingOrCorrupt,
     /// UEFI Secure Boot is enabled (`SecureBoot == 1`), unsupported by DeckBoot v1.
@@ -114,10 +117,11 @@ impl DiagnosticsReport {
 /// Reads UEFI `BootNext` (`u16`) if currently set in NVRAM.
 pub(crate) fn read_boot_next(fw: &impl FirmwareBackend) -> Result<Option<u16>, HelperError> {
     match fw.read_var(EFI_GLOBAL_VARIABLE_GUID_STR, "BootNext")? {
-        Some(rec) => match decode_boot_next(&rec.data) {
-            Ok(num) => Ok(Some(num)),
-            Err(_) => Ok(None),
-        },
+        Some(rec) => decode_boot_next(&rec.data)
+            .map(Some)
+            .map_err(|_| HelperError::FirmwareIo {
+                detail: "invalid BootNext reference".into(),
+            }),
         None => Ok(None),
     }
 }
@@ -174,9 +178,7 @@ pub fn run_efi_diagnostics<P: HelperPlatform>(
     let steamos_boot_num = boot_entries
         .iter()
         .find(|e| {
-            e.active
-                && !e.is_ephemeral
-                && !e.is_firmware_generic
+            e.is_native_os
                 && selected_esp
                     .as_ref()
                     .is_some_and(|esp| crate::core::on_partition(e.gpt_part_uuid.as_deref(), esp))
@@ -190,14 +192,29 @@ pub fn run_efi_diagnostics<P: HelperPlatform>(
 
     let mut findings = Vec::new();
 
-    if let Some(id) = crate::snapshots::pending_rollback(core)? {
+    let pending = crate::snapshots::pending_rollback(core, selected_esp.as_ref())?;
+    let can_rollback = |host: &crate::HostEspCandidate| {
+        core.list_snapshots().is_ok_and(|list| {
+            list.snapshots.iter().any(|snap| {
+                snap.integrity_ok
+                    && crate::core::on_partition(Some(&snap.host_esp_part_uuid), host)
+                    && pending.as_deref().is_none_or(|id| id == snap.snapshot_id)
+            })
+        })
+    };
+    if let Some(id) = pending.as_deref() {
+        let repair_available = selected_esp.as_ref().is_some_and(can_rollback);
         findings.push(DiagnosticFinding {
             code: DiagnosticCode::SnapshotRollbackInterrupted,
             risk: DiagnosticRisk::RequiresConfirmation,
             summary: "Boot Snapshot rollback interrupted".into(),
-            detail: format!("Retry rollback of {id} with explicit confirmation to finish restoring the files and firmware state."),
-            repair_action: Some("rollback_snapshot".into()),
-            repair_available: true,
+            detail: if repair_available {
+                format!("Retry rollback of {id} with explicit confirmation to finish restoring the files and firmware state.")
+            } else {
+                format!("No matching verified local snapshot. Retry on the original OS with snapshot {id}.")
+            },
+            repair_action: repair_available.then(|| "rollback_snapshot".into()),
+            repair_available,
         });
     }
 
@@ -240,12 +257,20 @@ pub fn run_efi_diagnostics<P: HelperPlatform>(
         if !is_ab_slot_or_forbidden_efi(cand) {
             continue;
         }
-        let has_efi = esp_backend
-            .file_exists_on_esp(cand, "EFI/deckboot/deckboot.efi")
-            .unwrap_or(false);
-        let has_cfg = esp_backend
-            .file_exists_on_esp(cand, "EFI/deckboot/deckboot.toml")
-            .unwrap_or(false);
+        let mut has_assets = false;
+        for path in ["EFI/deckboot/deckboot.efi", "EFI/deckboot/deckboot.toml"] {
+            match esp_backend.file_exists_on_esp(cand, path) {
+                Ok(found) => has_assets |= found,
+                Err(err) => findings.push(DiagnosticFinding {
+                    code: DiagnosticCode::AbSlotUnreadable,
+                    risk: DiagnosticRisk::RequiresConfirmation,
+                    summary: "SteamOS A/B slot status unknown".into(),
+                    detail: format!("Cannot inspect {}/{path}: {err}", cand.mount_path),
+                    repair_action: None,
+                    repair_available: false,
+                }),
+            }
+        }
         let entry_points_here = boot_entries.iter().any(|entry| {
             entry
                 .efi_file_path
@@ -254,7 +279,7 @@ pub fn run_efi_diagnostics<P: HelperPlatform>(
                 && crate::core::on_partition(entry.gpt_part_uuid.as_deref(), cand)
         });
 
-        if has_efi || has_cfg || entry_points_here {
+        if has_assets || entry_points_here {
             misinstalled_locations.push(format!(
                 "{} (label={:?}, uuid={:?})",
                 cand.mount_path, cand.part_label, cand.part_uuid
@@ -357,10 +382,30 @@ pub fn run_efi_diagnostics<P: HelperPlatform>(
         }
 
         // Inspect SteamOS Stage-1 loader (\EFI\steamos\steamcl.efi) read-only for one-click repair availability
-        if let Some(steamcl_bytes) =
-            esp_backend.read_esp_file_readonly(esp, STEAMOS_LOADER_REL_PATH)?
-        {
-            steamos_loader_intact = validate_uefi_pe32_plus(&steamcl_bytes).is_ok();
+        let loader = esp_backend.read_esp_file_readonly(esp, STEAMOS_LOADER_REL_PATH);
+        steamos_loader_intact =
+            matches!(&loader,Ok(Some(bytes)) if validate_uefi_pe32_plus(bytes).is_ok());
+        if !steamos_loader_intact {
+            let (code, detail) = match loader {
+                Err(err) => (
+                    DiagnosticCode::SteamosLoaderUnreadable,
+                    format!("Cannot inspect {STEAMOS_LOADER_REL_PATH}: {err}"),
+                ),
+                _ => (
+                    DiagnosticCode::SteamosLoaderMissingOrCorrupt,
+                    format!(
+                        "{STEAMOS_LOADER_REL_PATH} is missing or not a valid x86_64 EFI application"
+                    ),
+                ),
+            };
+            findings.push(DiagnosticFinding {
+                code,
+                risk: DiagnosticRisk::RequiresConfirmation,
+                summary: "SteamOS loader file could not be verified".into(),
+                detail,
+                repair_action: None,
+                repair_available: false,
+            });
         }
 
         // Inspect Boot-Loop Guard state.bin read-only
@@ -440,9 +485,7 @@ pub fn run_efi_diagnostics<P: HelperPlatform>(
             .find(|f| f.code == DiagnosticCode::DeckBootEfiMissingOrCorrupt)
     {
         damage.repair_action = Some("rollback_snapshot".into());
-        damage.repair_available = core.list_snapshots()?.snapshots.iter().any(|snap| {
-            snap.integrity_ok && crate::core::on_partition(Some(&snap.host_esp_part_uuid), host)
-        });
+        damage.repair_available = can_rollback(host);
     }
     let healthy = findings.is_empty();
 

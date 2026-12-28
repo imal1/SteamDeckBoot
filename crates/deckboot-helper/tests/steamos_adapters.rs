@@ -22,7 +22,7 @@ use tempfile::TempDir;
 fn minimal_valid_uefi_pe(tag: &[u8]) -> Vec<u8> {
     let pe_offset: usize = 0x80;
     let opt_hdr_offset = pe_offset + 24;
-    let total_len = (opt_hdr_offset + 0x70 + tag.len()).max(512);
+    let total_len = (0x200 + tag.len()).max(1024);
     let mut buf = vec![0u8; total_len];
     buf[0..2].copy_from_slice(b"MZ");
     buf[0x3C..0x40].copy_from_slice(&(pe_offset as u32).to_le_bytes());
@@ -31,7 +31,18 @@ fn minimal_valid_uefi_pe(tag: &[u8]) -> Vec<u8> {
     buf[pe_offset + 20..pe_offset + 22].copy_from_slice(&0x0070u16.to_le_bytes());
     buf[opt_hdr_offset..opt_hdr_offset + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
     buf[opt_hdr_offset + 68..opt_hdr_offset + 70].copy_from_slice(&10u16.to_le_bytes());
-    buf[opt_hdr_offset + 0x70..opt_hdr_offset + 0x70 + tag.len()].copy_from_slice(tag);
+    buf[pe_offset + 6] = 1;
+    buf[pe_offset + 22] = 2;
+    buf[opt_hdr_offset + 16..opt_hdr_offset + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[opt_hdr_offset + 56..opt_hdr_offset + 60].copy_from_slice(&0x2000u32.to_le_bytes());
+    buf[opt_hdr_offset + 60..opt_hdr_offset + 64].copy_from_slice(&0x200u32.to_le_bytes());
+    let section = opt_hdr_offset + 0x70;
+    buf[section..section + 5].copy_from_slice(b".text");
+    buf[section + 12..section + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[section + 16..section + 20].copy_from_slice(&512u32.to_le_bytes());
+    buf[section + 20..section + 24].copy_from_slice(&512u32.to_le_bytes());
+    buf[section + 36..section + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+    buf[0x200..0x200 + tag.len()].copy_from_slice(tag);
     buf
 }
 
@@ -173,10 +184,10 @@ fn steamos_sandbox_end_to_end_zero_overwrite_permissions_and_keep_snapshots() {
     fs::create_dir_all(steamcl.parent().unwrap()).unwrap();
     fs::create_dir_all(bootmgfw.parent().unwrap()).unwrap();
     fs::write(&bootx64, b"NATIVE_BOOTX64_BYTES").unwrap();
-    fs::write(&steamcl, b"NATIVE_STEAMCL_BYTES").unwrap();
+    fs::write(&steamcl, minimal_valid_uefi_pe(b"NATIVE_STEAMCL_BYTES")).unwrap();
     fs::write(&bootmgfw, b"NATIVE_BOOTMGFW_BYTES").unwrap();
     let h_bootx64 = sha256_hex(b"NATIVE_BOOTX64_BYTES");
-    let h_steamcl = sha256_hex(b"NATIVE_STEAMCL_BYTES");
+    let h_steamcl = sha256_hex(&minimal_valid_uefi_pe(b"NATIVE_STEAMCL_BYTES"));
     let h_bootmgfw = sha256_hex(b"NATIVE_BOOTMGFW_BYTES");
 
     // Seed SecureBoot=0, SteamOS Boot0001, Insyde Boot2001, BootOrder=[0x0001, 0x2001]
@@ -353,6 +364,10 @@ fn packaging_steamos_systemd_units_match_generator_and_atomic_update_preservatio
     assert!(socket_file.contains("WantedBy=sockets.target"));
 
     assert!(service_file.contains("ExecStart=/opt/deckboot/deckboot-helper serve"));
+    assert!(
+        !service_file.contains("Requires=deckboot-helper.socket"),
+        "socket removal would stop the serving process"
+    );
     assert!(service_file.contains("User=root"));
     assert!(service_file.contains("Group=root"));
     assert!(!service_file.contains("/var/lib/deckboot"));
@@ -362,4 +377,59 @@ fn packaging_steamos_systemd_units_match_generator_and_atomic_update_preservatio
     assert!(guard_file.contains("ExecStart=/opt/deckboot/deckboot-helper boot-guard"));
     assert!(guard_file.contains("User=root"));
     assert!(guard_file.contains("WantedBy=multi-user.target"));
+}
+
+#[test]
+fn ordinary_source_is_only_accepted_by_the_unprivileged_sandbox() {
+    use deckboot_helper::{HostProbe, linux::SteamOsHostProbe};
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("untrusted.efi");
+    let payload = minimal_valid_uefi_pe(b"user");
+    fs::write(&source, &payload).unwrap();
+    let path = source.to_str().unwrap();
+    assert_eq!(
+        SteamOsHostProbe::sandbox(tmp.path())
+            .read_source_efi(path)
+            .unwrap(),
+        payload
+    );
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        assert!(SteamOsHostProbe::live().read_source_efi(path).is_err());
+    }
+    let peer = deckboot_helper::PeerCredentials {
+        uid: 1000,
+        gid: 1000,
+        supplementary_gids: vec![],
+        pid: None,
+    };
+    let auth = deckboot_helper::PeerAuthPolicy::steamos_default();
+    assert!(auth.authorize(&peer).is_ok());
+    assert!(auth.authorize_install(&peer, 0).is_err());
+    assert!(auth.authorize_install(&peer, 1000).is_ok());
+    assert!(
+        auth.authorize_install(&deckboot_helper::PeerCredentials { uid: 0, ..peer }, 0)
+            .is_ok()
+    );
+}
+
+#[test]
+fn steamos_sandbox_source_requires_a_bounded_regular_file() {
+    use deckboot_helper::{HostProbe, linux::SteamOsHostProbe};
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("staged.efi");
+    let payload = minimal_valid_uefi_pe(b"source");
+    fs::write(&source, &payload).unwrap();
+    let probe = SteamOsHostProbe::sandbox(tmp.path());
+    let read = || probe.read_source_efi(source.to_str().unwrap());
+    assert_eq!(read().unwrap(), payload);
+    assert!(probe.read_source_efi(tmp.path().to_str().unwrap()).is_err());
+    let link = tmp.path().join("redirect.efi");
+    std::os::unix::fs::symlink(&source, &link).unwrap();
+    assert!(probe.read_source_efi(link.to_str().unwrap()).is_err());
+    fs::File::create(&source)
+        .unwrap()
+        .set_len(deckboot_helper::MAX_EFI_BYTES as u64 + 1)
+        .unwrap();
+    assert!(read().is_err());
 }

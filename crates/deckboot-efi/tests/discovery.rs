@@ -23,12 +23,12 @@ fn build_test_pe_image(
     let opt_offset = coff_offset + 20;
     let opt_size: usize = 240;
     let section_table_offset = opt_offset + opt_size;
-    let num_sections: u16 = if osrel_payload.is_some() { 1 } else { 0 };
+    let num_sections: u16 = if osrel_payload.is_some() { 3 } else { 1 };
     let data_offset: usize = 0x400;
 
     let total_len = match osrel_payload {
-        Some(payload) => data_offset + payload.len().max(0x200),
-        None => section_table_offset,
+        Some(payload) => data_offset + payload.len().next_multiple_of(0x200).max(0x200),
+        None => data_offset,
     };
     let mut img = vec![0u8; total_len];
 
@@ -48,7 +48,22 @@ fn build_test_pe_image(
     img[opt_offset..opt_offset + 2].copy_from_slice(&opt_magic.to_le_bytes());
     img[opt_offset + 68..opt_offset + 70].copy_from_slice(&subsystem.to_le_bytes());
 
+    img[coff_offset + 18] = 2;
+    img[opt_offset + 16..opt_offset + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+    img[opt_offset + 56..opt_offset + 60].copy_from_slice(&0x8000u32.to_le_bytes());
+    img[opt_offset + 60..opt_offset + 64].copy_from_slice(&0x200u32.to_le_bytes());
+    let text = section_table_offset + 40 * (num_sections as usize - 1);
+    img[text..text + 5].copy_from_slice(b".text");
+    img[text + 12..text + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+    img[text + 16..text + 20].copy_from_slice(&256u32.to_le_bytes());
+    img[text + 20..text + 24].copy_from_slice(&512u32.to_le_bytes());
+    img[text + 36..text + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
     if let Some(payload) = osrel_payload {
+        let linux = section_table_offset + 40;
+        img[linux..linux + 6].copy_from_slice(b".linux");
+        img[linux + 12..linux + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        img[linux + 16..linux + 20].copy_from_slice(&256u32.to_le_bytes());
+        img[linux + 20..linux + 24].copy_from_slice(&768u32.to_le_bytes());
         let sec = section_table_offset;
         img[sec..sec + 8].copy_from_slice(b".osrel\0\0");
         img[sec + 8..sec + 12].copy_from_slice(&(payload.len() as u32).to_le_bytes()); // VirtualSize
@@ -484,7 +499,9 @@ fn discovers_steamos_windows_linux_distros_ukis_and_external_fallback_while_excl
         "\\EFI\\Linux\\arch-linux.efi",
         valid_uki_with_osrel(b"PRETTY_NAME=\"Arch Linux\"\nVERSION_ID=2026.12\n"),
     );
-    esp.add_file("\\EFI\\Linux\\rescue-uki.efi", valid_efi_app());
+    let mut rescue = valid_uki_with_osrel(b"");
+    rescue[0x188..0x190].copy_from_slice(b".data\0\0\0");
+    esp.add_file("\\EFI\\Linux\\rescue-uki.efi", rescue);
     // DeckBoot itself must NEVER appear
     esp.add_file("\\EFI\\deckboot\\deckboot.efi", valid_efi_app());
     esp.add_file("\\EFI\\deckboot\\prev.efi", valid_efi_app());
@@ -660,7 +677,10 @@ fn strictly_filters_steamos_ab_slot_efis_while_preserving_host_esp_and_external_
     ));
     efi_b.add_file("\\SteamOS\\bootconf", b"slot=B".to_vec());
     efi_b.add_file("\\EFI\\SteamOS\\grubx64.efi", valid_efi_app());
-    efi_b.add_file("\\EFI\\Linux\\should-never-show.efi", valid_efi_app());
+    efi_b.add_file(
+        "\\EFI\\Linux\\should-never-show.efi",
+        valid_uki_with_osrel(b"NAME=Slot"),
+    );
 
     // Unlabeled A/B slot identifiable only via SteamOS/bootconf marker (no steamcl.efi)
     let mut unlabeled_slot = FakeVolume::new(make_partition_meta(
@@ -1028,4 +1048,198 @@ fn device_path_fallback_populates_gpt_identity_ignores_helper_bins_and_survives_
     assert_eq!(t.partition.partition_start, Some(4096));
     assert_eq!(t.partition.partition_size, Some(131_072));
     assert!(t.partition.is_gpt);
+}
+#[test]
+fn review_unicode_non_efi_file_ignored() {
+    let mut esp = FakeVolume::new(make_partition_meta(
+        (3, 23),
+        1,
+        make_guid(1),
+        Some("esp"),
+        PartitionTypeKind::EfiSystem,
+        false,
+    ));
+    esp.add_file(r"\EFI\Linux\说明", Vec::new());
+    esp.add_file(
+        r"\EFI\Linux\系统.efi",
+        valid_uki_with_osrel(b"PRETTY_NAME=OS"),
+    );
+    let mut backend = FakeBackend::new(vec![esp], vec![]);
+    let report = discover_targets(&mut backend, ScanMode::Fast, &DiscoveryOptions::default());
+    assert_eq!(report.targets.len(), 1);
+}
+#[test]
+fn review_truncated_efi_image_ignored() {
+    let mut esp = FakeVolume::new(make_partition_meta(
+        (3, 23),
+        1,
+        make_guid(1),
+        Some("esp"),
+        PartitionTypeKind::EfiSystem,
+        false,
+    ));
+    let mut truncated = valid_uki_with_osrel(b"PRETTY_NAME=OS");
+    truncated.truncate(0x80 + 24 + 70);
+    esp.add_file(r"\EFI\Linux\incomplete.efi", truncated);
+    let mut backend = FakeBackend::new(vec![esp], vec![]);
+    let report = discover_targets(&mut backend, ScanMode::Fast, &DiscoveryOptions::default());
+    assert!(
+        report.targets.is_empty(),
+        "truncated candidate incorrectly exposed: {:?}",
+        report.targets[0].file_path
+    );
+}
+
+#[test]
+fn uki_requires_a_nonempty_backed_linux_section_not_a_pe_addon() {
+    let mut esp = FakeVolume::new(make_partition_meta(
+        (3, 23),
+        1,
+        make_guid(1),
+        Some("esp"),
+        PartitionTypeKind::EfiSystem,
+        false,
+    ));
+    esp.add_file(r"\EFI\Linux\addon.efi", valid_efi_app());
+    let mut bad = valid_uki_with_osrel(b"NAME=Truncated");
+    bad.truncate(bad.len() - 1);
+    esp.add_file(r"\EFI\Linux\truncated.efi", bad);
+    esp.add_file(r"\EFI\Linux\good.efi", valid_uki_with_osrel(b"NAME=Linux"));
+    let mut backend = FakeBackend::new(vec![esp], vec![]);
+    let report = discover_targets(&mut backend, ScanMode::Fast, &DiscoveryOptions::default());
+    assert_eq!(
+        report
+            .targets
+            .iter()
+            .map(|t| t.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Linux"]
+    );
+}
+#[test]
+fn review_distinct_fallback_and_uki_together() {
+    let mut usb = FakeVolume::new(make_partition_meta(
+        (3, 5),
+        1,
+        make_guid(7),
+        Some("USB"),
+        PartitionTypeKind::EfiSystem,
+        true,
+    ));
+    usb.add_file(
+        r"\EFI\Linux\kernel.efi",
+        valid_uki_with_osrel(b"PRETTY_NAME=Linux"),
+    );
+    usb.add_file(r"\EFI\BOOT\BOOTX64.EFI", valid_efi_app());
+    let mut backend = FakeBackend::new(vec![usb], vec![]);
+    let report = discover_targets(&mut backend, ScanMode::Fast, &DiscoveryOptions::default());
+    assert_eq!(report.targets.len(), 2);
+}
+
+#[test]
+fn uncertain_slot_markers_and_stray_steamcl_never_authorize_a_volume() {
+    let mut primary = FakeVolume::new(make_partition_meta(
+        (3, 23),
+        1,
+        make_guid(1),
+        Some("esp"),
+        PartitionTypeKind::EfiSystem,
+        false,
+    ));
+    primary.add_file(r"\EFI\steamos\steamcl.efi", valid_efi_app());
+    let mut slot = FakeVolume::new(make_partition_meta(
+        (3, 23),
+        2,
+        make_guid(2),
+        None,
+        PartitionTypeKind::MicrosoftBasicData,
+        false,
+    ));
+    slot.add_file(r"\EFI\steamos\steamcl.efi", valid_efi_app());
+    slot.add_file(r"\EFI\BOOT\BOOTX64.EFI", valid_efi_app());
+    slot.add_file(r"\EFI\Linux\hidden.efi", valid_uki_with_osrel(b"NAME=Slot"));
+    let mut unreadable = slot.clone();
+    unreadable.inject_io_error(r"\SteamOS\bootconf");
+    slot.add_file(r"\SteamOS\bootconf", Vec::new());
+    let mut usb = FakeVolume::new(make_partition_meta(
+        (3, 5),
+        1,
+        make_guid(3),
+        Some("esp"),
+        PartitionTypeKind::EfiSystem,
+        false,
+    ));
+    usb.add_file(r"\EFI\steamos\steamcl.efi", valid_efi_app());
+    usb.add_file(r"\EFI\Microsoft\Boot\bootmgfw.efi", valid_efi_app());
+    for suspect in [unreadable, slot] {
+        let mut backend = FakeBackend::new(vec![suspect, primary.clone(), usb.clone()], vec![]);
+        let report = discover_targets(&mut backend, ScanMode::Fast, &DiscoveryOptions::default());
+        assert_eq!(
+            report.targets.iter().map(|t| t.kind).collect::<Vec<_>>(),
+            [TargetKind::SteamOs, TargetKind::Windows]
+        );
+        assert_eq!(report.volumes_excluded_ab_slot, 1);
+    }
+}
+
+#[test]
+fn recheck_cloned_partuuid_does_not_autostart_by_enumeration_order() {
+    use boot_config::{BootConfig, LoadedConfig};
+    use deckboot_efi::menu::{MenuAction, MenuController};
+    let mut internal = FakeVolume::new(make_partition_meta(
+        (3, 23),
+        1,
+        make_guid(1),
+        Some("esp"),
+        PartitionTypeKind::EfiSystem,
+        false,
+    ));
+    internal.add_file(r"\EFI\Microsoft\Boot\bootmgfw.efi", valid_efi_app());
+    let mut usb = FakeVolume::new(make_partition_meta(
+        (3, 5),
+        1,
+        make_guid(1),
+        Some("esp"),
+        PartitionTypeKind::EfiSystem,
+        false,
+    ));
+    usb.add_file(r"\EFI\Microsoft\Boot\bootmgfw.efi", valid_efi_app());
+    let original = discover_targets(
+        &mut FakeBackend::new(vec![internal.clone()], vec![]),
+        ScanMode::Fast,
+        &DiscoveryOptions::default(),
+    );
+    let mut cfg = BootConfig {
+        default_target: Some(original.targets[0].id.clone()),
+        timeout_secs: 1,
+        ..Default::default()
+    };
+    for volumes in [vec![usb.clone(), internal.clone()], vec![internal, usb]] {
+        let now = discover_targets(
+            &mut FakeBackend::new(volumes, vec![]),
+            ScanMode::Fast,
+            &DiscoveryOptions::default(),
+        );
+        assert_eq!(now.targets.len(), 2);
+        assert_ne!(now.targets[0].id, now.targets[1].id);
+        for key in [
+            cfg.default_target.clone(),
+            None,
+            Some(now.targets[0].id.clone()),
+        ] {
+            cfg.default_target = key;
+            let mut ctrl =
+                MenuController::new(LoadedConfig::Graphical(cfg.clone()), now.clone(), true);
+            assert_eq!(ctrl.countdown_secs(), None);
+            assert!(!matches!(
+                ctrl.tick_countdown_second(),
+                MenuAction::BootTarget { .. }
+            ));
+            ctrl.handle_input(deckboot_efi::menu::MenuInputEvent::MoveDown);
+            assert!(
+                matches!(ctrl.handle_input(deckboot_efi::menu::MenuInputEvent::Confirm),MenuAction::BootTarget{target,..} if target.media==MediaKind::External)
+            );
+        }
+        cfg.default_target = Some(original.targets[0].id.clone());
+    }
 }

@@ -18,12 +18,11 @@ use boot_config::{
     BootConfig, BootLoopState, LoadedConfig, MAX_CONFIG_BYTES, UEFI_CONFIG_PATH, VERSION,
 };
 use boot_render::{
-    BannerLevel, FrameSurface, MenuBanner, PanelRotation, card_hit_index, detect_panel_rotation,
+    BannerLevel, FrameSurface, MenuBanner, PanelRotation, detect_panel_rotation,
     render_ascii_emergency_screen, render_ascii_emergency_text, sha256_hex,
 };
 use uefi::boot::{
-    self, EventType, OpenProtocolAttributes, OpenProtocolParams, ScopedProtocol, SearchType,
-    TimerTrigger, Tpl,
+    self, EventType, OpenProtocolAttributes, OpenProtocolParams, ScopedProtocol, TimerTrigger, Tpl,
 };
 use uefi::proto::ProtocolPointer;
 use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, GraphicsOutput, PixelFormat};
@@ -31,8 +30,7 @@ use uefi::proto::console::pointer::{AbsolutePointer, Pointer};
 use uefi::proto::console::serial::Serial;
 use uefi::proto::console::text::{Input, InputEx, Key};
 use uefi::proto::device_path::DevicePath;
-use uefi::proto::loaded_image::LoadedImage;
-use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode};
+use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode, RegularFile};
 use uefi::proto::media::fs::SimpleFileSystem;
 use uefi::system::{self, with_config_table};
 use uefi::table::cfg::ConfigTableEntry;
@@ -59,6 +57,7 @@ const POLL_STALL_MS: u64 = 20;
 #[derive(Debug, Clone, Default)]
 pub struct UefiMenuOptions {
     pub initial_banner: Option<MenuBanner>,
+    pub retry_target_id: Option<String>,
     pub pause_countdown_reason: Option<String>,
     pub emit_smoke_trace: bool,
     pub emit_loop_guard_trace: bool,
@@ -100,50 +99,22 @@ struct UefiInputHandles {
 /// [`LoadedConfig::EmergencyAscii`] per ADR-0006.
 #[must_use]
 pub fn load_uefi_config() -> LoadedConfig {
-    let mut candidate_handles = Vec::new();
-    if let Ok(loaded) = open_protocol_get::<LoadedImage>(boot::image_handle())
-        && let Some(dev_handle) = loaded.device()
-    {
-        candidate_handles.push(dev_handle);
-    }
-    if let Ok(all_sfs) = boot::locate_handle_buffer(SearchType::from_proto::<SimpleFileSystem>()) {
-        for &handle in all_sfs.iter() {
-            if !candidate_handles.contains(&handle) {
-                candidate_handles.push(handle);
-            }
-        }
-    }
-
-    let Ok(path16) = CString16::try_from(UEFI_CONFIG_PATH) else {
-        return LoadedConfig::EmergencyAscii {
-            reason: String::from("Internal error: invalid UEFI config path"),
-        };
+    let handle = match crate::uefi_discovery::verified_host_esp() {
+        Ok(handle) => handle,
+        Err(reason) => return LoadedConfig::from_raw_result(Err(reason)),
     };
-
-    let mut last_io_error: Option<String> = None;
-    for handle in candidate_handles {
-        match read_config_from_volume(handle, &path16) {
-            VolumeConfigRead::Found(bytes) => return LoadedConfig::from_raw_result(Ok(bytes)),
-            VolumeConfigRead::TooLarge(size) => {
-                return LoadedConfig::EmergencyAscii {
-                    reason: format!(
-                        "Config too large ({size} bytes > {MAX_CONFIG_BYTES} byte limit)"
-                    ),
-                };
-            }
-            VolumeConfigRead::NotFound => {}
-            VolumeConfigRead::IoError(msg) => {
-                last_io_error = Some(msg);
-            }
-        }
-    }
-
-    if let Some(err) = last_io_error {
-        return LoadedConfig::EmergencyAscii { reason: err };
-    }
-
-    LoadedConfig::EmergencyAscii {
-        reason: format!("Config missing: {UEFI_CONFIG_PATH}"),
+    let Ok(path16) = CString16::try_from(UEFI_CONFIG_PATH) else {
+        return LoadedConfig::from_raw_result(Err("Invalid config path"));
+    };
+    match read_config_from_volume(handle, &path16) {
+        VolumeConfigRead::Found(bytes) => LoadedConfig::from_raw_result(Ok(bytes)),
+        VolumeConfigRead::TooLarge(size) => LoadedConfig::EmergencyAscii {
+            reason: format!("Config too large ({size} bytes > {MAX_CONFIG_BYTES} byte limit)"),
+        },
+        VolumeConfigRead::NotFound => LoadedConfig::EmergencyAscii {
+            reason: format!("Config missing: {UEFI_CONFIG_PATH}"),
+        },
+        VolumeConfigRead::IoError(reason) => LoadedConfig::EmergencyAscii { reason },
     }
 }
 
@@ -204,6 +175,78 @@ fn read_config_from_volume(handle: Handle, path16: &CString16) -> VolumeConfigRe
     }
 
     VolumeConfigRead::Found(out)
+}
+
+fn rename_config(file: &mut RegularFile, name: &str) -> Result<(), ()> {
+    #[repr(align(8))]
+    struct AlignedInfo([u8; 256]);
+    let mut storage = AlignedInfo([0; 256]);
+    let info = file.get_boxed_info::<FileInfo>().map_err(|_| ())?;
+    let dest = CString16::try_from(name).map_err(|_| ())?;
+    let renamed = FileInfo::new(
+        &mut storage.0,
+        info.file_size(),
+        info.physical_size(),
+        *info.create_time(),
+        *info.last_access_time(),
+        *info.modification_time(),
+        info.attribute(),
+        &dest,
+    )
+    .map_err(|_| ())?;
+    file.set_info(renamed).map_err(|_| ())
+}
+
+/// FAT SetInfo cannot overwrite an existing filename. Verify a fresh staging
+/// file, retain the original until promotion, and never truncate a live config.
+/// A power loss between renames leaves config missing (manual ASCII).
+fn save_bootnext_preference(target: &str, enabled: bool) -> Result<(), ()> {
+    let handle = crate::uefi_discovery::verified_host_esp().map_err(|_| ())?;
+    let path = CString16::try_from(UEFI_CONFIG_PATH).map_err(|_| ())?;
+    let VolumeConfigRead::Found(raw) = read_config_from_volume(handle, &path) else {
+        return Err(());
+    };
+    let updated = BootConfig::with_bootnext_preference(&raw, target, enabled).map_err(|_| ())?;
+
+    let mut sfs = open_protocol_get::<SimpleFileSystem>(handle).map_err(|_| ())?;
+    let mut root = sfs.open_volume().map_err(|_| ())?;
+    let stage = CString16::try_from(r"\EFI\deckboot\deckboot.new").map_err(|_| ())?;
+    let backup = CString16::try_from(r"\EFI\deckboot\deckboot.bak").map_err(|_| ())?;
+    for name in [&stage, &backup] {
+        if !matches!(root.open(name,FileMode::Read,FileAttribute::empty()),Err(e) if e.status()==Status::NOT_FOUND)
+        {
+            return Err(());
+        }
+    }
+    let mut original = root
+        .open(&path, FileMode::ReadWrite, FileAttribute::empty())
+        .map_err(|_| ())?
+        .into_regular_file()
+        .ok_or(())?;
+    let mut temp = root
+        .open(&stage, FileMode::CreateReadWrite, FileAttribute::empty())
+        .map_err(|_| ())?
+        .into_regular_file()
+        .ok_or(())?;
+    let mut verify = vec![0; updated.len() + 1];
+    if temp.write(updated.as_bytes()).is_err()
+        || temp.flush().is_err()
+        || temp.set_position(0).is_err()
+        || temp.read(&mut verify).ok() != Some(updated.len())
+        || &verify[..updated.len()] != updated.as_bytes()
+        || rename_config(&mut original, "deckboot.bak").is_err()
+    {
+        let _ = temp.delete();
+        return Err(());
+    }
+    if rename_config(&mut temp, "deckboot.toml").is_err() {
+        let _ = rename_config(&mut original, "deckboot.toml");
+        let _ = temp.delete();
+        return Err(());
+    }
+    temp.flush().map_err(|_| ())?;
+    drop(temp);
+    original.delete().map_err(|_| ())
 }
 
 /// Reads the SMBIOS Type 1 product name (or Type 2 board product) from UEFI configuration tables
@@ -388,6 +431,10 @@ pub fn run_menu_session_with_hid<H: UsbHidNavFallback>(
         }
     }
 
+    if let Some(id) = options.retry_target_id.as_deref() {
+        let _ = controller.focus_retry(id);
+    }
+
     if options.emit_loop_guard_trace {
         let (decision_tag, cause_tag, timeout_val) = match &startup_decision {
             StartupGuardDecision::StartCountdown { timeout_secs, .. } => {
@@ -409,7 +456,7 @@ pub fn run_menu_session_with_hid<H: UsbHidNavFallback>(
     // Render initial frame before entering the interactive poll loop.
     present_menu_frame(
         &mut controller,
-        gop_ctx.as_ref(),
+        &mut gop_ctx,
         &mut blt_scratch,
         options.emit_smoke_trace,
     );
@@ -452,6 +499,19 @@ pub fn run_menu_session_with_hid<H: UsbHidNavFallback>(
             }
             let had_countdown = controller.countdown_secs().is_some();
             let step = guard_session.on_input(&mut state_backend, &mut controller, event);
+            if event == MenuInputEvent::ToggleBootNext
+                && let Some(target) = controller.selected_target()
+            {
+                let enabled = controller.is_bootnext_enabled(&target.id);
+                if controller.config().is_none()
+                    || save_bootnext_preference(&target.id, enabled).is_err()
+                {
+                    controller.set_warning_banner(format!(
+                        "BootNext {} for this session only - save failed",
+                        if enabled { "on" } else { "off" }
+                    ));
+                }
+            }
             if had_countdown
                 && controller.countdown_secs().is_none()
                 && options.emit_loop_guard_trace
@@ -472,7 +532,7 @@ pub fn run_menu_session_with_hid<H: UsbHidNavFallback>(
                 GuardedMenuStep::RequestDeepScan => {
                     present_menu_frame(
                         &mut controller,
-                        gop_ctx.as_ref(),
+                        &mut gop_ctx,
                         &mut blt_scratch,
                         options.emit_smoke_trace,
                     );
@@ -624,7 +684,7 @@ pub fn run_menu_session_with_hid<H: UsbHidNavFallback>(
         if needs_redraw {
             present_menu_frame(
                 &mut controller,
-                gop_ctx.as_ref(),
+                &mut gop_ctx,
                 &mut blt_scratch,
                 options.emit_smoke_trace,
             );
@@ -677,11 +737,11 @@ fn select_primary_gop(smbios_product: Option<&str>, loaded: &LoadedConfig) -> Op
 
 fn present_menu_frame(
     controller: &mut MenuController,
-    gop_ctx: Option<&GopContext>,
+    gop_ctx: &mut Option<GopContext>,
     blt_scratch: &mut Vec<BltPixel>,
     emit_smoke_trace: bool,
 ) {
-    let Some(ctx) = gop_ctx else {
+    let Some(ctx) = gop_ctx.as_ref() else {
         // Headless fallback: print pure ASCII emergency menu to ConOut.
         let ascii = controller.build_ascii_view(VERSION);
         let _ = system::with_stdout(|stdout| stdout.clear());
@@ -704,15 +764,15 @@ fn present_menu_frame(
     let surface = render_surface_for_gop(controller, ctx);
     let method = match (&surface, open_protocol_get::<GraphicsOutput>(ctx.handle)) {
         (Some(frame), Ok(mut gop)) => blit_surface_to_gop(&mut gop, frame, blt_scratch),
-        _ => "fallback-console",
+        _ => None,
     };
 
-    if method == "fallback-console" {
-        let ascii = controller.build_ascii_view(VERSION);
-        for line in render_ascii_emergency_text(&ascii) {
-            uefi::println!("{line}");
-        }
-    }
+    let Some(method) = method else {
+        controller.degrade_to_ascii("GOP output failed - use keyboard");
+        // Disable GOP hit-testing too. Console lines use a different layout.
+        *gop_ctx = None;
+        return present_menu_frame(controller, gop_ctx, blt_scratch, emit_smoke_trace);
+    };
 
     if emit_smoke_trace {
         let mode_tag = match controller.mode() {
@@ -789,13 +849,13 @@ fn blit_surface_to_gop(
     gop: &mut GraphicsOutput,
     surface: &FrameSurface,
     blt_scratch: &mut Vec<BltPixel>,
-) -> &'static str {
+) -> Option<&'static str> {
     let width = surface.width() as usize;
     let height = surface.height() as usize;
     let px_count = width.saturating_mul(height);
 
     blt_scratch.clear();
-    blt_scratch.reserve(px_count.saturating_sub(blt_scratch.capacity()));
+    blt_scratch.try_reserve(px_count).ok()?;
     for px in surface.pixels().as_chunks::<4>().0 {
         blt_scratch.push(BltPixel::new(px[0], px[1], px[2]));
     }
@@ -809,22 +869,25 @@ fn blit_surface_to_gop(
         })
         .is_ok()
     {
-        return "blt";
+        return Some("blt");
     }
 
     let info = gop.current_mode_info();
     let fmt = info.pixel_format();
     if fmt == PixelFormat::BltOnly {
-        return "blt-failed";
+        return None;
     }
 
     let stride = info.stride();
     let mask = info.pixel_bitmask();
     let mut fb = gop.frame_buffer();
     if fb.as_mut_ptr().is_null() {
-        return "framebuffer-null";
+        return None;
     }
     let fb_size = fb.size();
+    if stride < width || height.checked_mul(stride)?.checked_mul(4)? > fb_size {
+        return None;
+    }
     let src = surface.pixels();
     for y in 0..height {
         for x in 0..width {
@@ -861,7 +924,7 @@ fn blit_surface_to_gop(
             }
         }
     }
-    "framebuffer"
+    Some("framebuffer")
 }
 
 const fn pack_channel(value: u8, mask: u32) -> u32 {
@@ -1026,8 +1089,7 @@ fn poll_uefi_inputs<H: UsbHidNavFallback>(
                         let (lw, lh) = ctx
                             .rotation
                             .logical_dimensions(ctx.physical_w, ctx.physical_h);
-                        let view = controller.build_graphical_view(VERSION, None);
-                        if let Some(hit) = card_hit_index(&view, lw, lh, lx, ly) {
+                        if let Some(hit) = controller.touch_index(lw, lh, lx, ly) {
                             if hit == controller.selected_index() {
                                 out.push(MenuInputEvent::ActivateIndex(hit));
                             } else {
@@ -1143,6 +1205,7 @@ const fn startup_pause_cause_tag(cause: &StartupPauseCause) -> &'static str {
         StartupPauseCause::HeldInputAtStartup => "held_input",
         StartupPauseCause::TimeoutDisabled => "timeout_zero",
         StartupPauseCause::NoTargets => "no_targets",
+        StartupPauseCause::DefaultUnavailable => "default_unavailable",
         StartupPauseCause::PreviousUnconfirmedGuardedBoot { .. } => "unconfirmed_guarded_boot",
         StartupPauseCause::PreviouslyPausedAfterFailure { .. } => "paused_after_failure",
         StartupPauseCause::CorruptStateFile { .. } => "corrupt_state_bin",

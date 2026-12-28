@@ -52,6 +52,7 @@ pub(crate) fn guard_config<P: HelperPlatform>(
     esp: &HostEspCandidate,
     text: &str,
     enabled: bool,
+    live_targets: Option<&[String]>,
 ) -> Result<String, HelperError> {
     let mut doc = crate::core::validate_config_toml(text)?;
     let Some(target) = local_target::<P>(esp) else {
@@ -77,7 +78,10 @@ pub(crate) fn guard_config<P: HelperPlatform>(
         doc.as_table_mut()
     };
     if !table.contains_key(key) {
-        if !enabled {
+        if !enabled
+            && !live_targets
+                .is_some_and(|list| list.iter().any(|id| !id.eq_ignore_ascii_case(&target)))
+        {
             return Ok(text.to_string());
         }
         table[key] = toml_edit::value(toml_edit::Array::new());
@@ -91,13 +95,38 @@ pub(crate) fn guard_config<P: HelperPlatform>(
         item.as_str()
             .is_some_and(|s| s.eq_ignore_ascii_case(&target))
     };
-    if targets.iter().any(matches) == enabled {
-        return Ok(text.to_string());
+    // Rollback restores preferences, but other OS installations own their live registrations.
+    let mut changed = false;
+    if let Some(live) = live_targets {
+        let before = targets.len();
+        targets.retain(|value| {
+            matches(value)
+                || value
+                    .as_str()
+                    .is_some_and(|id| live.iter().any(|other| other.eq_ignore_ascii_case(id)))
+        });
+        changed = before != targets.len();
+        for id in live {
+            if !id.eq_ignore_ascii_case(&target)
+                && !targets
+                    .iter()
+                    .any(|v| v.as_str().is_some_and(|old| old.eq_ignore_ascii_case(id)))
+            {
+                targets.push(id.as_str());
+                changed = true;
+            }
+        }
     }
-    if enabled {
-        targets.push(target);
-    } else {
-        targets.retain(|value| !matches(value));
+    if targets.iter().any(matches) != enabled {
+        if enabled {
+            targets.push(target);
+        } else {
+            targets.retain(|value| !matches(value));
+        }
+        changed = true;
+    }
+    if !changed {
+        return Ok(text.to_string());
     }
     let result = doc.to_string();
     crate::core::validate_config_toml(&result)?;
@@ -156,7 +185,6 @@ pub(crate) fn run_silent_boot_guard<P: HelperPlatform>(
     let mut healed_actions = Vec::new();
     let mut warnings = Vec::new();
     let mut skipped_reasons = Vec::new();
-    let audit_changes = &mut audit.changes;
     let mut state_bin_confirmed = false;
 
     // Check all safety conditions before touching ESP or firmware.
@@ -167,6 +195,7 @@ pub(crate) fn run_silent_boot_guard<P: HelperPlatform>(
         DiagnosticCode::SecureBootUnknown,
         DiagnosticCode::HostEspUnavailable,
         DiagnosticCode::EspLowSpace,
+        DiagnosticCode::AbSlotUnreadable,
     ] {
         if initial_diag.has_code(code) {
             hard_blockers.push(format!("{code:?}: refusing silent modifications"));
@@ -228,11 +257,11 @@ pub(crate) fn run_silent_boot_guard<P: HelperPlatform>(
         });
     }
     if boot_guard_enabled && let Some(ref esp) = selected_esp {
-        match confirm_pending_state_bin(core, esp) {
+        match confirm_pending_state_bin(core, esp, audit) {
             Ok(Some(change_desc)) => {
                 state_bin_confirmed = true;
                 healed_actions.push(BootGuardAction::ConfirmedBootLoopState);
-                audit_changes.push(change_desc);
+                audit.record(change_desc)?;
             }
             Ok(None) => {}
             Err(warn_msg) => {
@@ -251,13 +280,9 @@ pub(crate) fn run_silent_boot_guard<P: HelperPlatform>(
         if let Some(next_num) = current_boot_next
             && ephemeral_nums.contains(&next_num)
         {
+            audit.intent("nvram:delete:BootNext")?;
             fw.delete_var(EFI_GLOBAL_VARIABLE_GUID_STR, "BootNext")?;
-            audit_changes.push(format!("nvram:delete:BootNext(0x{next_num:04X})"));
-        }
-        for &eph_num in &ephemeral_nums {
-            let var_name = format_boot_var_name(eph_num);
-            fw.delete_var(EFI_GLOBAL_VARIABLE_GUID_STR, &var_name)?;
-            audit_changes.push(format!("nvram:delete:{var_name}"));
+            audit.record(format!("nvram:delete:BootNext(0x{next_num:04X})"))?;
         }
         // Strip any ephemeral slots from BootOrder if they somehow appeared there.
         let cur_order = read_boot_order(fw)?;
@@ -266,13 +291,39 @@ pub(crate) fn run_silent_boot_guard<P: HelperPlatform>(
                 .into_iter()
                 .filter(|n| !ephemeral_nums.contains(n))
                 .collect();
+            audit.intent("nvram:write:BootOrder")?;
             fw.write_var(
                 EFI_GLOBAL_VARIABLE_GUID_STR,
                 "BootOrder",
                 EFI_VARIABLE_NV_BS_RT,
                 &encode_boot_order(&filtered),
             )?;
-            audit_changes.push(format!("nvram:write:BootOrder={filtered:?}"));
+            audit.record(format!("nvram:write:BootOrder={filtered:?}"))?;
+        }
+        if read_boot_next(fw)?.is_some_and(|n| ephemeral_nums.contains(&n))
+            || read_boot_order(fw)?
+                .iter()
+                .any(|n| ephemeral_nums.contains(n))
+        {
+            return Err(HelperError::FirmwareIo {
+                detail: "temporary slot remains referenced".into(),
+            });
+        }
+        for &num in &ephemeral_nums {
+            let name = format_boot_var_name(num);
+            if !fw
+                .read_var(EFI_GLOBAL_VARIABLE_GUID_STR, &name)?
+                .is_some_and(|rec| {
+                    EfiLoadOption::decode(&rec.data).is_ok_and(|option| option.is_ephemeral())
+                })
+            {
+                return Err(HelperError::FirmwareIo {
+                    detail: format!("ownership of {name} changed"),
+                });
+            }
+            audit.intent(format!("nvram:delete:{name}"))?;
+            fw.delete_var(EFI_GLOBAL_VARIABLE_GUID_STR, &name)?;
+            audit.record(format!("nvram:delete:{name}"))?;
         }
         healed_actions.push(BootGuardAction::CleanedStaleEphemeralSlot);
     }
@@ -308,13 +359,14 @@ pub(crate) fn run_silent_boot_guard<P: HelperPlatform>(
         let existing_nums = fw.list_boot_vars()?;
         let new_boot_num = choose_deckboot_boot_slot(fw, &existing_nums)?;
         let var_name = format_boot_var_name(new_boot_num);
+        audit.intent(format!("nvram:write:{var_name}"))?;
         fw.write_var(
             EFI_GLOBAL_VARIABLE_GUID_STR,
             &var_name,
             EFI_VARIABLE_NV_BS_RT,
             &encoded_opt,
         )?;
-        audit_changes.push(format!("nvram:write:{var_name}"));
+        audit.record(format!("nvram:write:{var_name}"))?;
 
         let cur_order = read_boot_order(fw)?;
         let mut new_order = Vec::with_capacity(cur_order.len() + 1);
@@ -324,13 +376,14 @@ pub(crate) fn run_silent_boot_guard<P: HelperPlatform>(
                 new_order.push(num);
             }
         }
+        audit.intent("nvram:write:BootOrder")?;
         fw.write_var(
             EFI_GLOBAL_VARIABLE_GUID_STR,
             "BootOrder",
             EFI_VARIABLE_NV_BS_RT,
             &encode_boot_order(&new_order),
         )?;
-        audit_changes.push(format!("nvram:write:BootOrder={new_order:?}"));
+        audit.record(format!("nvram:write:BootOrder={new_order:?}"))?;
         healed_actions.push(BootGuardAction::RecreatedDeckBootEntry);
     } else if initial_diag.has_code(DiagnosticCode::BootOrderHijacked)
         && initial_diag.deckboot_efi_valid
@@ -345,13 +398,14 @@ pub(crate) fn run_silent_boot_guard<P: HelperPlatform>(
                 new_order.push(num);
             }
         }
+        audit.intent("nvram:write:BootOrder")?;
         fw.write_var(
             EFI_GLOBAL_VARIABLE_GUID_STR,
             "BootOrder",
             EFI_VARIABLE_NV_BS_RT,
             &encode_boot_order(&new_order),
         )?;
-        audit_changes.push(format!("nvram:write:BootOrder={new_order:?}"));
+        audit.record(format!("nvram:write:BootOrder={new_order:?}"))?;
         healed_actions.push(BootGuardAction::RestoredBootOrderPriority);
     }
 
@@ -427,6 +481,7 @@ pub(crate) fn repair_steamos_boot_entry<P: HelperPlatform>(
     let candidates = core.platform().probe().probe_esp_candidates()?;
     let esp =
         select_host_esp(&candidates).map_err(|detail| HelperError::HostEspInvalid { detail })?;
+    crate::snapshots::require_committed(core, &esp)?;
 
     // Read-only verification of \EFI\steamos\steamcl.efi (strictly zero overwrite!).
     let steamcl_bytes = match core
@@ -455,14 +510,13 @@ pub(crate) fn repair_steamos_boot_entry<P: HelperPlatform>(
     let fw = core.platform().firmware();
     let entries = enumerate_boot_entries(fw, Some(&esp))?;
     let deckboot_boot_num = entries.iter().find(|e| e.is_deckboot).map(|e| e.boot_num);
-    let existing_steamos = entries.iter().find(|e| {
-        !e.is_ephemeral
-            && !e.is_firmware_generic
-            && crate::core::on_partition(e.gpt_part_uuid.as_deref(), &esp)
+    let is_steamos = |e: &crate::model::FirmwareBootEntryInfo| {
+        e.is_native_os
             && e.efi_file_path
                 .as_deref()
                 .is_some_and(|p| p.eq_ignore_ascii_case(STEAMOS_LOADER_UEFI_PATH))
-    });
+    };
+    let existing_steamos = entries.iter().find(|entry| is_steamos(entry));
 
     let part_uuid = esp
         .part_uuid
@@ -487,31 +541,20 @@ pub(crate) fn repair_steamos_boot_entry<P: HelperPlatform>(
         detail: format!("failed to encode SteamOS EFI_LOAD_OPTION: {e:?}"),
     })?;
 
-    let audit_changes = &mut audit.changes;
     let (steamos_boot_num, created_new_entry) = match existing_steamos {
-        Some(existing) if existing.active => (existing.boot_num, false),
-        Some(existing) => {
-            let var_name = format_boot_var_name(existing.boot_num);
-            fw.write_var(
-                EFI_GLOBAL_VARIABLE_GUID_STR,
-                &var_name,
-                EFI_VARIABLE_NV_BS_RT,
-                &encoded_opt,
-            )?;
-            audit_changes.push(format!("nvram:write:{var_name}(reactivated SteamOS)"));
-            (existing.boot_num, false)
-        }
+        Some(existing) => (existing.boot_num, false),
         None => {
             let existing_nums = fw.list_boot_vars()?;
             let new_num = choose_deckboot_boot_slot(fw, &existing_nums)?;
             let var_name = format_boot_var_name(new_num);
+            audit.intent(format!("nvram:write:{var_name}"))?;
             fw.write_var(
                 EFI_GLOBAL_VARIABLE_GUID_STR,
                 &var_name,
                 EFI_VARIABLE_NV_BS_RT,
                 &encoded_opt,
             )?;
-            audit_changes.push(format!("nvram:write:{var_name}(SteamOS)"));
+            audit.record(format!("nvram:write:{var_name}(SteamOS)"))?;
             (new_num, true)
         }
     };
@@ -526,13 +569,26 @@ pub(crate) fn repair_steamos_boot_entry<P: HelperPlatform>(
         } else {
             new_order.insert(0, steamos_boot_num);
         }
+        audit.intent("nvram:write:BootOrder")?;
         fw.write_var(
             EFI_GLOBAL_VARIABLE_GUID_STR,
             "BootOrder",
             EFI_VARIABLE_NV_BS_RT,
             &encode_boot_order(&new_order),
         )?;
-        audit_changes.push(format!("nvram:write:BootOrder={new_order:?}"));
+        audit.record(format!("nvram:write:BootOrder={new_order:?}"))?;
+    }
+
+    if read_boot_order(fw)? != new_order
+        || !enumerate_boot_entries(fw, Some(&esp))?
+            .iter()
+            .any(|entry| entry.boot_num == steamos_boot_num && is_steamos(entry))
+    {
+        return Err(HelperError::FirmwareIo {
+            detail: format!(
+                "SteamOS Boot{steamos_boot_num:04X} or BootOrder failed read-back verification"
+            ),
+        });
     }
 
     audit.details =
@@ -554,6 +610,7 @@ pub(crate) fn repair_steamos_boot_entry<P: HelperPlatform>(
 fn confirm_pending_state_bin<P: HelperPlatform>(
     core: &HelperCore<P>,
     esp: &HostEspCandidate,
+    audit: &mut AuditOperation,
 ) -> Result<Option<String>, String> {
     let raw_opt = core
         .platform()
@@ -603,20 +660,48 @@ fn confirm_pending_state_bin<P: HelperPlatform>(
     {
         return Ok(None);
     }
+    // A native bypass after a failed chainload must not confirm the failed attempt.
+    if state.flags & boot_config::FLAG_BOOTNEXT_PATH == 0
+        && (handoff.source.as_deref() != Some("chainload")
+            || !handoff
+                .target_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(&target)))
+    {
+        return Ok(None);
+    }
     // BootNext resets volatile handoff variables. Check BootCurrent against the actual loader.
     if state.flags & boot_config::FLAG_BOOTNEXT_PATH != 0 {
+        if handoff
+            .source
+            .as_deref()
+            .is_some_and(|source| source != "bootnext")
+        {
+            return Ok(None);
+        }
         let current = fw
             .read_var(EFI_GLOBAL_VARIABLE_GUID_STR, "BootCurrent")
             .map_err(|e| e.to_string())?
             .and_then(|r| boot_config::boot_option::decode_boot_next(&r.data).ok());
-        let matches = enumerate_boot_entries(fw, Some(esp))
+        let Some(num) = current.filter(|num| !(0x2000..=0x2fff).contains(num)) else {
+            return Ok(None);
+        };
+        let matches = fw
+            .read_var(EFI_GLOBAL_VARIABLE_GUID_STR, &format_boot_var_name(num))
             .map_err(|e| e.to_string())?
-            .iter()
-            .any(|entry| {
-                current == Some(entry.boot_num)
-                    && entry.gpt_part_uuid == esp.part_uuid
-                    && entry
-                        .efi_file_path
+            .and_then(|record| EfiLoadOption::decode(&record.data).ok())
+            .is_some_and(|opt| {
+                let (uuid, path) = boot_config::boot_option::extract_load_option_gpt_uuid_and_path(
+                    &opt.file_path_list,
+                );
+                opt.is_active_boot()
+                    && crate::core::hd_matches_host(&opt.file_path_list, esp)
+                    && crate::core::on_partition(
+                        uuid.map(|guid| crate::device_path::format_uefi_guid(&guid))
+                            .as_deref(),
+                        esp,
+                    )
+                    && path
                         .as_deref()
                         .zip(P::GUARD_LOADER_PATH)
                         .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
@@ -638,10 +723,14 @@ fn confirm_pending_state_bin<P: HelperPlatform>(
         .map_err(|e| format!("encoded state.bin failed CRC self-check: {e}"))?;
 
     let expected_sha = sha256_hex(&encoded);
-    let written_path = core
-        .platform()
-        .esp()
-        .atomic_write_deckboot_file(esp, DECKBOOT_STATE_FILENAME, &encoded, &expected_sha)
+    let written_path = audit
+        .write_esp(
+            core.platform().esp(),
+            esp,
+            DECKBOOT_STATE_FILENAME,
+            &encoded,
+            &expected_sha,
+        )
         .map_err(|e| format!("failed to atomically confirm state.bin: {e}"))?;
 
     Ok(Some(format!(

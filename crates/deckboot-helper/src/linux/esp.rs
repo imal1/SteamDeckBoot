@@ -3,7 +3,9 @@ use std::fs;
 use std::io::Read;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::model::{GPT_ESP_TYPE_GUID, HelperError, HostEspCandidate, MAX_EFI_BYTES};
 use crate::traits::HostProbe;
@@ -38,13 +40,27 @@ impl HostProbe for SteamOsHostProbe {
     }
 
     fn read_source_efi(&self, source_path: &str) -> Result<Vec<u8>, HelperError> {
+        // SAFETY: geteuid has no preconditions. Only a root installer may supply
+        // a path to the live probe, even when invoked outside Varlink.
+        if self.sandbox_root.is_none() && unsafe { libc::geteuid() } != 0 {
+            return Err(HelperError::PermissionDenied {
+                detail: "live installation requires root".into(),
+            });
+        }
         if source_path.trim().is_empty() {
             return Err(HelperError::InvalidEfiImage {
                 detail: "efi_source_path must not be empty".to_string(),
             });
         }
         let path = Path::new(source_path);
-        let meta = fs::metadata(path).map_err(|e| HelperError::InvalidEfiImage {
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|e| HelperError::InvalidEfiImage {
+                detail: format!("cannot open source EFI '{}': {e}", path.display()),
+            })?;
+        let meta = file.metadata().map_err(|e| HelperError::InvalidEfiImage {
             detail: format!("cannot inspect source EFI '{}': {e}", path.display()),
         })?;
         if !meta.is_file() {
@@ -61,9 +77,6 @@ impl HostProbe for SteamOsHostProbe {
                 ),
             });
         }
-        let mut file = fs::File::open(path).map_err(|e| HelperError::InvalidEfiImage {
-            detail: format!("cannot open source EFI '{}': {e}", path.display()),
-        })?;
         let mut buf = Vec::with_capacity(meta.len() as usize);
         file.by_ref()
             .take((MAX_EFI_BYTES + 1) as u64)
@@ -121,9 +134,7 @@ fn probe_live_steamos_esp_candidates() -> Result<Vec<HostEspCandidate>, HelperEr
             detail: format!("failed to read /proc/self/mountinfo: {e}"),
         })?;
 
-    let by_partuuid = index_dev_disk_symlinks(Path::new("/dev/disk/by-partuuid"));
-    let by_partlabel = index_dev_disk_symlinks(Path::new("/dev/disk/by-partlabel"));
-    let by_parttype = index_dev_disk_symlinks(Path::new("/dev/disk/by-parttypeuuid"));
+    let shared_esp = fs::canonicalize("/dev/disk/by-partsets/shared/esp").ok();
 
     let mut candidates = Vec::new();
     for line in mountinfo.lines() {
@@ -146,39 +157,100 @@ fn probe_live_steamos_esp_candidates() -> Result<Vec<HostEspCandidate>, HelperEr
             continue;
         }
 
-        let canonical_dev =
-            fs::canonicalize(mount_source).unwrap_or_else(|_| PathBuf::from(mount_source));
-        let dev_name = canonical_dev
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
+        // SteamOS assigns the shared partition to /esp. A bind of a subdirectory,
+        // a same-label volume elsewhere, or a different device cannot satisfy this proof.
+        if pre_fields[3] != "/" || !matches!(mount_point.as_str(), "/esp" | "/efi" | "/boot/efi") {
+            continue;
+        }
+        let Ok(canonical_dev) = fs::canonicalize(mount_source) else {
+            continue;
+        };
+        if mount_point == "/esp" && shared_esp.as_ref() != Some(&canonical_dev) {
+            continue;
+        }
+        let Some(dev_name) = canonical_dev.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let sys_dir = Path::new("/sys/class/block").join(dev_name);
+        let Ok(device) = fs::metadata(&canonical_dev) else {
+            continue;
+        };
+        let Ok(mounted) = fs::metadata(&mount_point) else {
+            continue;
+        };
+        if !device.file_type().is_block_device()
+            || device.rdev() != mounted.dev()
+            || !fs::read_to_string(sys_dir.join("dev")).is_ok_and(|s| s.trim() == pre_fields[2])
+        {
+            continue;
+        }
+        let Some((disk, _)) = dev_name.rsplit_once('p') else {
+            continue;
+        };
+        let disk_dir = Path::new("/sys/class/block").join(disk);
+        let nonremovable =
+            fs::read_to_string(disk_dir.join("removable")).is_ok_and(|s| s.trim() == "0");
+        let internal = if disk.starts_with("nvme") {
+            disk.rsplit_once('n').is_some_and(|(controller, _)| {
+                fs::read_to_string(
+                    Path::new("/sys/class/nvme")
+                        .join(controller)
+                        .join("transport"),
+                )
+                .is_ok_and(|transport| transport.trim() == "pcie")
+            })
+        } else {
+            disk.starts_with("mmcblk")
+                && fs::read_to_string(disk_dir.join("device/type"))
+                    .is_ok_and(|kind| kind.trim() == "MMC")
+        };
+        if !nonremovable || !internal {
+            continue;
+        }
 
-        let part_uuid = by_partuuid
-            .iter()
-            .find(|(_, target)| *target == canonical_dev)
-            .map(|(name, _)| name.to_ascii_lowercase());
-        let part_label = by_partlabel
-            .iter()
-            .find(|(_, target)| *target == canonical_dev)
-            .map(|(name, _)| name.clone());
-        let part_type_guid = by_parttype
-            .iter()
-            .find(|(_, target)| *target == canonical_dev)
-            .map(|(name, _)| name.to_ascii_lowercase())
-            .or_else(|| {
-                // Fallback: on SteamOS `/dev/disk/by-partsets/shared/esp` points to the Host ESP.
-                if part_label
-                    .as_deref()
-                    .is_some_and(|l| l.eq_ignore_ascii_case("esp"))
-                {
-                    Some(GPT_ESP_TYPE_GUID.to_string())
-                } else {
-                    None
-                }
-            });
-
-        let (partition_number, partition_start_lba, partition_size_lba) =
-            read_sysfs_partition_geometry(dev_name);
+        // Use partition metadata for this exact device. GPT type is never inferred
+        // from a filesystem or partition label (and by-parttypeuuid is not unique).
+        let Ok(info) = Command::new("/usr/bin/udevadm")
+            .args(["info", "--query=property", "--name"])
+            .arg(&canonical_dev)
+            .output()
+        else {
+            continue;
+        };
+        if !info.status.success() {
+            continue;
+        }
+        let properties = String::from_utf8_lossy(&info.stdout);
+        let property = |key: &str| properties.lines().find_map(|line| line.strip_prefix(key));
+        if property("ID_PART_ENTRY_SCHEME=") != Some("gpt")
+            || property("DEVNAME=") != canonical_dev.to_str()
+        {
+            continue;
+        }
+        let part_type_guid = property("ID_PART_ENTRY_TYPE=").map(str::to_ascii_lowercase);
+        let part_uuid = property("ID_PART_ENTRY_UUID=").map(str::to_ascii_lowercase);
+        let part_label = property("ID_PART_ENTRY_NAME=").map(str::to_string);
+        let Some(sector_bytes) = fs::read_to_string(disk_dir.join("queue/logical_block_size"))
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|n| *n >= 512 && n.is_power_of_two())
+        else {
+            continue;
+        };
+        let (partition_number, start, size) = read_sysfs_partition_geometry(dev_name);
+        if property("ID_PART_ENTRY_NUMBER=").and_then(|n| n.parse().ok()) != Some(partition_number)
+            || property("ID_PART_ENTRY_OFFSET=").and_then(|n| n.parse().ok()) != Some(start)
+            || property("ID_PART_ENTRY_SIZE=").and_then(|n| n.parse().ok()) != Some(size)
+        {
+            continue;
+        }
+        // sysfs counts 512-byte units even when the logical sector size is 4 KiB.
+        let ratio = sector_bytes / 512;
+        if !start.is_multiple_of(ratio) || !size.is_multiple_of(ratio) {
+            continue;
+        }
+        let partition_start_lba = start / ratio;
+        let partition_size_lba = size / ratio;
 
         let (free_bytes, total_bytes, writable) =
             stat_mount(Path::new(&mount_point)).unwrap_or((0, 0, false));
@@ -199,22 +271,6 @@ fn probe_live_steamos_esp_candidates() -> Result<Vec<HostEspCandidate>, HelperEr
     }
 
     Ok(candidates)
-}
-
-fn index_dev_disk_symlinks(dir: &Path) -> Vec<(String, PathBuf)> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
-            continue;
-        };
-        if let Ok(target) = fs::canonicalize(entry.path()) {
-            out.push((name, target));
-        }
-    }
-    out
 }
 
 fn read_sysfs_partition_geometry(dev_name: &str) -> (u32, u64, u64) {

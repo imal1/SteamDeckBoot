@@ -50,13 +50,16 @@ pub trait StateFileBackend {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartupPauseCause {
     /// Caller supplied an explicit pause reason (e.g. synchronous LoadImage/StartImage error).
-    ExternalPauseReason { reason: String },
+    ExternalPauseReason {
+        reason: String,
+    },
     /// Sustained/buffered input was detected immediately on menu entry.
     HeldInputAtStartup,
     /// Configured `timeout_secs == 0` permanently disables automatic countdown.
     TimeoutDisabled,
     /// Zero discoverable Boot Targets available to auto-boot.
     NoTargets,
+    DefaultUnavailable,
     /// Previous automatic boot of a Boot-Guard-registered target never confirmed completion.
     PreviousUnconfirmedGuardedBoot {
         target_display: String,
@@ -68,9 +71,13 @@ pub enum StartupPauseCause {
         last_uefi_status: u32,
     },
     /// `\EFI\deckboot\state.bin` failed binary header/version/CRC-32/UTF-8 validation.
-    CorruptStateFile { error: StateBinError },
+    CorruptStateFile {
+        error: StateBinError,
+    },
     /// Reading `\EFI\deckboot\state.bin` failed at the filesystem layer.
-    StateReadError { error: StateBackendError },
+    StateReadError {
+        error: StateBackendError,
+    },
 }
 
 /// Startup decision returned by [`evaluate_startup_guard`].
@@ -193,6 +200,13 @@ pub fn evaluate_startup_guard<B: StateFileBackend>(
         };
     }
 
+    if crate::menu::controller::resolve_default_index(Some(config), targets).is_none() {
+        return StartupGuardDecision::StayInMenu {
+            pause_cause: StartupPauseCause::DefaultUnavailable,
+            warning_banner: Some(String::from(crate::menu::controller::DEFAULT_UNAVAILABLE)),
+            base_state: read_clean_state_best_effort(backend),
+        };
+    }
     let raw_bytes = match backend.read_state_file() {
         Ok(StateFileRead::Missing) => {
             return StartupGuardDecision::StartCountdown {
@@ -230,9 +244,7 @@ pub fn evaluate_startup_guard<B: StateFileBackend>(
         let disarmed = state.disarm_after_pause();
         // Best-effort disarm write to Host ESP; even if read-only, we stay safely paused.
         let _ = backend.write_state_file(&disarmed.encode());
-        let banner = format!(
-            "Boot-Loop Guard paused auto-boot: {target_display} did not confirm previous boot"
-        );
+        let banner = format!("Auto-boot paused: {target_display} did not confirm last boot");
         return StartupGuardDecision::StayInMenu {
             pause_cause: StartupPauseCause::PreviousUnconfirmedGuardedBoot {
                 target_display,

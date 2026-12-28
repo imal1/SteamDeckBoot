@@ -3,6 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+# Feature-specific smoke binaries must never replace the production EFI.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/smoke-${0##*/}"
 
 usage() {
   cat <<'EOF'
@@ -201,7 +203,7 @@ if [ -z "$EFI_PATH" ]; then
     exit 2
   fi
   cargo "${CARGO_ARGS[@]}"
-  EFI_PATH="${REPO_ROOT}/target/x86_64-unknown-uefi/${PROFILE}/deckboot.efi"
+  EFI_PATH="${CARGO_TARGET_DIR}/x86_64-unknown-uefi/${PROFILE}/deckboot.efi"
 fi
 
 if [ ! -r "$EFI_PATH" ]; then
@@ -249,9 +251,9 @@ def make_pe32plus_efi(osrel: bytes | None = None) -> bytes:
     opt = coff + 20
     opt_size = 240
     sec_off = opt + opt_size
-    num_sec = 1 if osrel is not None else 0
+    num_sec = 3 if osrel is not None else 1
     data_off = 0x400
-    total = data_off + max(len(osrel), 512) if osrel is not None else sec_off
+    total = data_off + max(len(osrel), 512) if osrel is not None else data_off
     buf = bytearray(total)
     buf[0:2] = b"MZ"
     struct.pack_into("<I", buf, 0x3C, e_lfanew)
@@ -261,7 +263,14 @@ def make_pe32plus_efi(osrel: bytes | None = None) -> bytes:
     struct.pack_into("<H", buf, coff + 16, opt_size)
     struct.pack_into("<H", buf, opt + 0, 0x020B)  # PE32+
     struct.pack_into("<H", buf, opt + 68, 10)  # IMAGE_SUBSYSTEM_EFI_APPLICATION
+    struct.pack_into("<H", buf, coff + 18, 2)
+    struct.pack_into("<I", buf, opt + 16, 0x1000)
+    struct.pack_into("<II", buf, opt + 56, 0x8000, 512)
+    text = sec_off + (num_sec - 1) * 40
+    struct.pack_into("<8sIIII", buf, text, b".text", 256, 0x1000, 256, 512)
+    struct.pack_into("<I", buf, text + 36, 0x60000020)
     if osrel is not None:
+        struct.pack_into("<8sIIII", buf, sec_off + 40, b".linux", 256, 0x2000, 256, 768)
         buf[sec_off : sec_off + 8] = b".osrel\0\0"
         struct.pack_into("<I", buf, sec_off + 8, len(osrel))
         raw_size = ((len(osrel) + 511) // 512) * 512

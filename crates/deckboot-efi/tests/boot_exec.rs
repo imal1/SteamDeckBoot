@@ -23,6 +23,9 @@ struct FakeBootExecBackend {
     unloaded_handles: Vec<usize>,
     load_error: Option<BackendError>,
     start_error: Option<BackendError>,
+    fail_read: Option<&'static str>,
+    fail_write: Option<&'static str>,
+    fail_delete: Option<&'static str>,
     resets: Vec<ResetKind>,
 }
 
@@ -72,6 +75,12 @@ impl BootExecBackend for FakeBootExecBackend {
         vendor_guid: [u8; 16],
         name: &str,
     ) -> Result<Option<(Vec<u8>, u32)>, BackendError> {
+        if self.fail_read == Some(name) {
+            return Err(BackendError::new(
+                BackendErrorKind::DeviceError,
+                "simulated firmware read failure",
+            ));
+        }
         Ok(self.vars.get(&(vendor_guid, String::from(name))).cloned())
     }
 
@@ -82,6 +91,12 @@ impl BootExecBackend for FakeBootExecBackend {
         attributes: u32,
         data: &[u8],
     ) -> Result<(), BackendError> {
+        if self.fail_write == Some(name) {
+            return Err(BackendError::new(
+                BackendErrorKind::DeviceError,
+                "simulated firmware write failure",
+            ));
+        }
         if (attributes & EFI_VARIABLE_NON_VOLATILE) != 0 {
             self.nv_write_count += 1;
         }
@@ -95,6 +110,12 @@ impl BootExecBackend for FakeBootExecBackend {
     }
 
     fn delete_variable(&mut self, vendor_guid: [u8; 16], name: &str) -> Result<(), BackendError> {
+        if self.fail_delete == Some(name) {
+            return Err(BackendError::new(
+                BackendErrorKind::DeviceError,
+                "simulated firmware delete failure",
+            ));
+        }
         self.vars.remove(&(vendor_guid, String::from(name)));
         Ok(())
     }
@@ -491,6 +512,10 @@ fn chainload_synchronous_failures_return_structured_errors_and_unload_loaded_ima
     assert!(load_fail_backend.started_handles.is_empty());
     assert!(load_fail_backend.unloaded_handles.is_empty());
     assert_eq!(load_fail_backend.nv_write_count, 0);
+    assert!(
+        load_fail_backend.vars.is_empty(),
+        "a failed LoadImage cannot publish a handoff"
+    );
 
     // Case 2: start_image fails -> MUST unload the loaded image handle cleanly
     let mut start_fail_backend = FakeBootExecBackend {
@@ -511,6 +536,10 @@ fn chainload_synchronous_failures_return_structured_errors_and_unload_loaded_ima
         "loaded image must be unloaded when start_image returns an error"
     );
     assert_eq!(start_fail_backend.nv_write_count, 0);
+    assert!(
+        start_fail_backend.vars.is_empty(),
+        "a failed StartImage must retract the failed handoff"
+    );
 
     // Case 3: missing partition DevicePath -> fails at BuildDevicePath
     let mut bad_target = target;
@@ -875,4 +904,287 @@ fn prepare_bootnext_collapses_duplicate_stale_ephemeral_slots_and_handles_non_gp
         "extra stale ephemeral slot must be deleted to enforce single-slot exclusivity"
     );
     assert!(backend.resets.is_empty(), "prepare_bootnext must not reset");
+}
+
+#[test]
+fn cleanup_never_aliases_boot_names_or_reclaims_firmware_reserved_slots() {
+    let mut fw = FakeBootExecBackend::default();
+    let temp = EfiLoadOption::new_ephemeral(end_entire_dp())
+        .encode()
+        .unwrap();
+    let native = EfiLoadOption::new_active("Windows", end_entire_dp(), vec![])
+        .encode()
+        .unwrap();
+    fw.seed_var(
+        EFI_GLOBAL_VARIABLE_GUID,
+        "Boot008A",
+        EFI_VARIABLE_NV_BS_RT,
+        native,
+    );
+    fw.seed_var(
+        EFI_GLOBAL_VARIABLE_GUID,
+        "Boot008a",
+        EFI_VARIABLE_NV_BS_RT,
+        temp.clone(),
+    );
+    fw.seed_var(
+        EFI_GLOBAL_VARIABLE_GUID,
+        "Boot2001",
+        EFI_VARIABLE_NV_BS_RT,
+        temp,
+    );
+    let before = fw.vars.clone();
+    let result = cleanup_ephemeral_boot_slots(&mut fw);
+    assert!(result.removed_slots.is_empty());
+    assert_eq!(fw.vars, before);
+    assert_eq!(
+        boot_config::boot_option::choose_ephemeral_boot_slot(&[(0x2001, true)]),
+        Some(0x80)
+    );
+}
+
+#[test]
+fn failed_bootnext_preparation_leaves_no_new_slot_or_silent_failure() {
+    use deckboot_efi::boot_exec::{BootExecContext, prepare_bootnext};
+    let ctx = BootExecContext::new("0.1.0", 1);
+    let target = sample_target(
+        [7; 16],
+        "usb",
+        "USB",
+        r"\EFI\Boot\Bootx64.efi",
+        deckboot_efi::discovery::MediaKind::External,
+    );
+    for mut fw in [
+        FakeBootExecBackend {
+            fail_read: Some("Boot0081"),
+            ..Default::default()
+        },
+        FakeBootExecBackend {
+            fail_delete: Some("Boot0082"),
+            ..Default::default()
+        },
+        FakeBootExecBackend {
+            fail_write: Some("BootNext"),
+            ..Default::default()
+        },
+    ] {
+        if fw.fail_write.is_none() {
+            for name in ["Boot0081", "Boot0082"] {
+                fw.seed_var(
+                    EFI_GLOBAL_VARIABLE_GUID,
+                    name,
+                    EFI_VARIABLE_NV_BS_RT,
+                    EfiLoadOption::new_ephemeral(end_entire_dp())
+                        .encode()
+                        .unwrap(),
+                );
+            }
+        }
+        let before = fw.vars.clone();
+        assert!(prepare_bootnext(&mut fw, &target, &ctx).is_err());
+        assert_eq!(fw.vars, before);
+    }
+}
+
+#[test]
+fn bootnext_does_not_reuse_an_inactive_or_truncated_load_option() {
+    use deckboot_efi::boot_exec::{BootExecContext, BootNextSlotKind, prepare_bootnext};
+    let target = sample_target(
+        [7; 16],
+        "usb",
+        "USB",
+        r"\EFI\Boot\Bootx64.efi",
+        deckboot_efi::discovery::MediaKind::External,
+    );
+    for fault in ["truncated", "inactive", "wrong partition", "wrong disk"] {
+        let mut fw = FakeBootExecBackend::default();
+        let mut path =
+            append_file_path_node_bytes(&sample_gpt_part_dp([7; 16]), &target.file_path).unwrap();
+        if fault == "truncated" {
+            path.pop();
+        } else if fault == "wrong partition" {
+            path[4..8].copy_from_slice(&99_u32.to_le_bytes());
+        } else if fault == "wrong disk" {
+            path.splice(0..0, [3, 5, 6, 0, 2, 1]);
+        }
+        let mut opt = EfiLoadOption::new_active("USB", path, vec![]);
+        if fault == "inactive" {
+            opt.attributes = 0;
+        }
+        fw.seed_var(
+            EFI_GLOBAL_VARIABLE_GUID,
+            "Boot0001",
+            EFI_VARIABLE_NV_BS_RT,
+            opt.encode().unwrap(),
+        );
+        let out = prepare_bootnext(&mut fw, &target, &BootExecContext::new("0.1.0", 1)).unwrap();
+        assert!(matches!(
+            out.slot_kind,
+            BootNextSlotKind::EphemeralSlot { .. }
+        ));
+    }
+}
+
+#[test]
+fn recheck_dangling_order_slot_must_not_become_persistent_default() {
+    use deckboot_efi::boot_exec::{BootExecContext, prepare_bootnext};
+    let target = sample_target(
+        [7; 16],
+        "usb",
+        "USB",
+        r"\EFI\Boot\Bootx64.efi",
+        deckboot_efi::discovery::MediaKind::External,
+    );
+    let mut fw = FakeBootExecBackend::default();
+    let g = EFI_GLOBAL_VARIABLE_GUID;
+    fw.seed_var(
+        g,
+        "Boot0080",
+        EFI_VARIABLE_NV_BS_RT,
+        EfiLoadOption::new_ephemeral(end_entire_dp())
+            .encode()
+            .unwrap(),
+    );
+    fw.seed_var(
+        g,
+        "Boot0001",
+        EFI_VARIABLE_NV_BS_RT,
+        EfiLoadOption::new_active("SteamOS", end_entire_dp(), vec![])
+            .encode()
+            .unwrap(),
+    );
+    fw.seed_var(
+        g,
+        "BootOrder",
+        EFI_VARIABLE_NV_BS_RT,
+        encode_boot_order(&[0x80, 1]),
+    );
+    fw.fail_write = Some("BootOrder");
+    let report = cleanup_ephemeral_boot_slots(&mut fw);
+    assert!(!report.warnings.is_empty());
+    let res = prepare_bootnext(&mut fw, &target, &BootExecContext::new("0.1.0", 1));
+    if let Ok(o) = res {
+        let order = decode_boot_order(&fw.get_var_raw(g, "BootOrder").unwrap().0).unwrap();
+        let next = decode_boot_next(&fw.get_var_raw(g, "BootNext").unwrap().0).unwrap();
+        assert!(
+            !order.contains(&next),
+            "BootOrder={order:X?}, BootNext={next:X}, outcome={:?}",
+            o.slot_kind
+        );
+    }
+}
+
+#[test]
+fn bootnext_reserves_missing_slots_and_preserves_failed_reference_cleanup() {
+    use deckboot_efi::boot_exec::{BootExecContext, prepare_bootnext};
+    let target = sample_target(
+        [7; 16],
+        "usb",
+        "USB",
+        r"\EFI\Boot\Bootx64.efi",
+        deckboot_efi::discovery::MediaKind::External,
+    );
+    let mut fw = FakeBootExecBackend::default();
+    let g = EFI_GLOBAL_VARIABLE_GUID;
+    fw.seed_var(
+        g,
+        "BootOrder",
+        EFI_VARIABLE_NV_BS_RT,
+        encode_boot_order(&[0x80, 1]),
+    );
+    fw.seed_var(
+        g,
+        "BootNext",
+        EFI_VARIABLE_NV_BS_RT,
+        0x81u16.to_le_bytes().to_vec(),
+    );
+    let context = BootExecContext::new("0.1.0", 1);
+    prepare_bootnext(&mut fw, &target, &context).unwrap();
+    assert!(fw.get_var_raw(g, "Boot0080").is_none());
+    assert!(fw.get_var_raw(g, "Boot0081").is_none());
+    assert!(fw.get_var_raw(g, "Boot0082").is_some());
+    fw.fail_delete = Some("BootNext");
+    let report = cleanup_ephemeral_boot_slots(&mut fw);
+    assert!(!report.warnings.is_empty());
+    assert!(report.removed_slots.is_empty());
+    assert!(fw.get_var_raw(g, "Boot0082").is_some());
+}
+
+#[test]
+fn cloned_guid_does_not_reuse_another_disk_or_an_ambiguous_short_path() {
+    use deckboot_efi::boot_exec::{BootExecContext, BootNextSlotKind, prepare_bootnext};
+    let uuid = [0x11; 16];
+    let mut target = sample_target(
+        uuid,
+        "uuid",
+        "Windows",
+        r"\EFI\Microsoft\Boot\bootmgfw.efi",
+        deckboot_efi::discovery::MediaKind::External,
+    );
+    target.partition.volume_key = "uuid@123456789abcdef0".into();
+    target
+        .partition
+        .device_path_bytes
+        .splice(..0, [3, 5, 6, 0, 1, 0]);
+    let mut fw = FakeBootExecBackend::default();
+    for (name, prefix) in [("Boot0001", vec![]), ("Boot0002", vec![3, 5, 6, 0, 2, 0])] {
+        let mut hd = sample_gpt_part_dp(uuid);
+        hd.splice(..0, prefix);
+        let path = append_file_path_node_bytes(&hd, &target.file_path).unwrap();
+        fw.seed_var(
+            EFI_GLOBAL_VARIABLE_GUID,
+            name,
+            EFI_VARIABLE_NV_BS_RT,
+            EfiLoadOption::new_active("Windows", path, vec![])
+                .encode()
+                .unwrap(),
+        );
+    }
+    let result = prepare_bootnext(&mut fw, &target, &BootExecContext::new("0.1.0", 1)).unwrap();
+    assert!(matches!(
+        result.slot_kind,
+        BootNextSlotKind::EphemeralSlot { .. }
+    ));
+}
+
+#[test]
+fn application_category_entries_are_not_bootnext_slots_or_cleanup_targets() {
+    use deckboot_efi::boot_exec::{BootExecContext, BootNextSlotKind, prepare_bootnext};
+    let target = sample_target(
+        [0x77; 16],
+        "disk",
+        "SteamOS",
+        r"\EFI\steamos\steamcl.efi",
+        deckboot_efi::discovery::MediaKind::Internal,
+    );
+    let mut fw = FakeBootExecBackend::default();
+    let path = append_file_path_node_bytes(&target.partition.device_path_bytes, &target.file_path)
+        .unwrap();
+    for (name, mut opt) in [
+        (
+            "Boot0001",
+            EfiLoadOption::new_active("SteamOS", path.clone(), vec![]),
+        ),
+        ("Boot0080", EfiLoadOption::new_ephemeral(path)),
+    ] {
+        opt.attributes |= 0x100;
+        fw.seed_var(
+            EFI_GLOBAL_VARIABLE_GUID,
+            name,
+            EFI_VARIABLE_NV_BS_RT,
+            opt.encode().unwrap(),
+        );
+    }
+    let original = fw.vars.clone();
+    assert!(
+        cleanup_ephemeral_boot_slots(&mut fw)
+            .removed_slots
+            .is_empty()
+    );
+    assert_eq!(fw.vars, original);
+    let result = prepare_bootnext(&mut fw, &target, &BootExecContext::new("0.1.0", 1)).unwrap();
+    assert!(matches!(
+        result.slot_kind,
+        BootNextSlotKind::EphemeralSlot { slot: 0x81, .. }
+    ));
 }

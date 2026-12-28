@@ -60,7 +60,12 @@ pub fn init_uefi_boot_session(
 ) -> (UefiBootExecBackend, BootExecContext, EphemeralCleanupReport) {
     let mut backend = UefiBootExecBackend::new();
     let _ = backend.disable_watchdog();
-    let time_init_usec = backend.current_time_usec();
+    // BLI timestamps share the firmware clock origin. The calibration delay
+    // is loader work, not the time spent in firmware before loader startup.
+    let time_init_usec = backend
+        .start_tsc
+        .checked_div(backend.ticks_per_usec)
+        .unwrap_or(0);
     let cleanup = cleanup_ephemeral_boot_slots(&mut backend);
     let ctx = BootExecContext::new(version, time_init_usec);
     (backend, ctx, cleanup)
@@ -70,8 +75,7 @@ impl BootExecBackend for UefiBootExecBackend {
     type ImageHandle = Handle;
 
     fn current_time_usec(&mut self) -> u64 {
-        let elapsed_ticks = read_tsc().saturating_sub(self.start_tsc);
-        if let Some(computed) = elapsed_ticks.checked_div(self.ticks_per_usec) {
+        if let Some(computed) = read_tsc().checked_div(self.ticks_per_usec) {
             self.fallback_usec = self.fallback_usec.max(computed);
             self.fallback_usec
         } else {
@@ -347,13 +351,13 @@ pub fn run_smoke_chainload(version: &str) -> ! {
     let report = discover_uefi_targets(ScanMode::Deep);
     uefi::println!("[SMOKE_TARGETS] count={} mode=deep", report.targets.len());
 
-    // Scenario A: Internal ESP contains \EFI\Linux\test-target.efi ->
+    // Scenario A: Internal ESP contains \EFI\Test\grubx64.efi ->
     // verify ephemeral single-slot reuse+cleanup, synchronous chainload error recovery,
     // and live Chainload Path with volatile handoff inspection inside test-target.efi.
     if let Some(chainload_target) = report
         .targets
         .iter()
-        .find(|t| t.canonical_path_key == "\\EFI\\LINUX\\TEST-TARGET.EFI")
+        .find(|t| t.canonical_path_key == "\\EFI\\TEST\\GRUBX64.EFI")
     {
         // 1. Ephemeral slot allocation, single-slot reuse, and startup cleanup cycle
         let mut fake_ext_a = chainload_target.clone();
@@ -419,7 +423,7 @@ pub fn run_smoke_chainload(version: &str) -> ! {
             }
         }
 
-        // 3. Live Chainload Path into \EFI\Linux\test-target.efi
+        // 3. Live Chainload Path into \EFI\Test\grubx64.efi
         uefi::println!(
             "[SMOKE_CHAINLOAD_LAUNCH] target={} path={}",
             chainload_target.id,

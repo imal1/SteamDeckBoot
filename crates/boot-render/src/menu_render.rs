@@ -28,7 +28,7 @@ use crate::RgbaColor;
 
 /// Default footer action hint bar displayed in the graphical Boot Manager menu.
 pub const DEFAULT_ACTION_BAR: &str =
-    "[Up/Down] Select  [Enter] Boot  [R] Deep Scan  [B] Toggle BootNext  [F2] BIOS";
+    "[Up/Down] Select  [Enter] Boot  [R] Scan  [B] BootNext  [F2] BIOS";
 
 /// Visual theme colors resolved from `boot_config::ThemeConfig`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -581,7 +581,7 @@ fn draw_menu_text_overlay(
             (116.0 * sx) as i32,
             (130.0 * sy) as i32,
             (1056.0 * sx) as u32,
-            body_scale,
+            fit_scale(&banner.text, body_scale, (1056.0 * sx) as u32),
             banner_fg,
             &banner.text,
         );
@@ -696,7 +696,7 @@ fn draw_menu_text_overlay(
         (88.0 * sx) as i32,
         (718.0 * sy) as i32,
         (1104.0 * sx) as u32,
-        body_scale,
+        fit_scale(&view.action_bar, body_scale, (1104.0 * sx) as u32),
         view.theme.text_primary,
         &view.action_bar,
     );
@@ -717,4 +717,9 @@ fn draw_menu_text_overlay(
 fn scale_bucket(raw: f32, min: u32, max: u32) -> u32 {
     let rounded = (raw + 0.25) as u32;
     rounded.clamp(min, max)
+}
+
+#[cfg(feature = "backend-tiny-skia")]
+fn fit_scale(text: &str, preferred: u32, width: u32) -> u32 {
+    (width / measure_text_width(text, 1).max(1)).clamp(1, preferred)
 }

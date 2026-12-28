@@ -19,7 +19,6 @@ const PE_SIGNATURE_LEN: usize = 4;
 const COFF_HEADER_LEN: usize = 20;
 const OPT_SUBSYSTEM_OFFSET: usize = 68;
 const OPT_MIN_LEN_FOR_SUBSYSTEM: usize = OPT_SUBSYSTEM_OFFSET + 2;
-const SECTION_HEADER_LEN: usize = 40;
 
 /// Byte range of a PE section in the backing file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,12 +34,14 @@ pub struct PeHeaderInfo {
     pub section_table_end: usize,
     /// Location of the UAPI UKI `.osrel` section, if present in the parsed header bytes.
     pub osrel_section: Option<SectionSpan>,
+    pub has_linux_section: bool,
 }
 
 /// Reasons a candidate `.efi` file is rejected by PE32+ validation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeError {
     TooShort,
+    InvalidLayout(boot_config::pe::LayoutError),
     InvalidDosMagic,
     InvalidPeOffset,
     InvalidPeSignature,
@@ -51,8 +52,12 @@ pub enum PeError {
 }
 
 /// Validates that `bytes` starts with a well-formed PE32+ x86_64 UEFI Application header
-/// and locates the `.osrel` section if the section table lies within `bytes`.
+/// and locates the optional UKI `.osrel` section.
 pub fn validate_efi_pe_header(bytes: &[u8]) -> Result<PeHeaderInfo, PeError> {
+    validate_prefix(bytes, bytes.len() as u64)
+}
+
+pub(super) fn validate_prefix(bytes: &[u8], file_size: u64) -> Result<PeHeaderInfo, PeError> {
     if bytes.len() < DOS_HEADER_MIN_LEN {
         return Err(PeError::TooShort);
     }
@@ -81,7 +86,6 @@ pub fn validate_efi_pe_header(bytes: &[u8]) -> Result<PeHeaderInfo, PeError> {
         return Err(PeError::UnsupportedMachine(machine));
     }
 
-    let num_sections = usize::from(read_u16_le(bytes, coff_offset + 2).ok_or(PeError::TooShort)?);
     let opt_size = read_u16_le(bytes, coff_offset + 16).ok_or(PeError::TooShort)?;
     if usize::from(opt_size) < OPT_MIN_LEN_FOR_SUBSYSTEM {
         return Err(PeError::InvalidOptionalHeaderSize(opt_size));
@@ -105,41 +109,24 @@ pub fn validate_efi_pe_header(bytes: &[u8]) -> Result<PeHeaderInfo, PeError> {
         return Err(PeError::UnsupportedSubsystem(subsystem));
     }
 
-    let section_table_offset = opt_offset
-        .checked_add(usize::from(opt_size))
-        .ok_or(PeError::InvalidPeOffset)?;
-    let section_table_len = num_sections
-        .checked_mul(SECTION_HEADER_LEN)
-        .ok_or(PeError::InvalidPeOffset)?;
-    let section_table_end = section_table_offset
-        .checked_add(section_table_len)
-        .ok_or(PeError::InvalidPeOffset)?;
-
+    let sections =
+        boot_config::pe::check_layout(bytes, file_size, opt_offset, usize::from(opt_size))
+            .map_err(PeError::InvalidLayout)?;
+    let section_table_end = opt_offset + usize::from(opt_size) + sections.len();
     let mut osrel_section = None;
-    for sec_idx in 0..num_sections {
-        let Some(entry_start) = section_table_offset.checked_add(sec_idx * SECTION_HEADER_LEN)
-        else {
-            break;
-        };
-        let Some(entry_end) = entry_start.checked_add(SECTION_HEADER_LEN) else {
-            break;
-        };
-        if entry_end > bytes.len() {
-            break;
-        }
-        if &bytes[entry_start..entry_start + 8] == b".osrel\0\0" {
-            let virtual_size = read_u32_le(bytes, entry_start + 8).unwrap_or(0);
-            let raw_size = read_u32_le(bytes, entry_start + 16).unwrap_or(0);
-            let raw_ptr = read_u32_le(bytes, entry_start + 20).unwrap_or(0);
-            let effective_len = if virtual_size > 0 {
-                virtual_size.min(raw_size)
-            } else {
+    for section in sections.as_chunks::<40>().0 {
+        if &section[..8] == b".osrel\0\0" {
+            let virtual_size = read_u32_le(section, 8).unwrap_or(0);
+            let raw_size = read_u32_le(section, 16).unwrap_or(0);
+            let length = if virtual_size == 0 {
                 raw_size
+            } else {
+                raw_size.min(virtual_size)
             };
-            if raw_ptr > 0 && effective_len > 0 {
+            if length > 0 {
                 osrel_section = Some(SectionSpan {
-                    offset: raw_ptr,
-                    length: effective_len,
+                    offset: read_u32_le(section, 20).unwrap_or(0),
+                    length,
                 });
             }
             break;
@@ -148,6 +135,11 @@ pub fn validate_efi_pe_header(bytes: &[u8]) -> Result<PeHeaderInfo, PeError> {
 
     Ok(PeHeaderInfo {
         section_table_end,
+        has_linux_section: sections
+            .as_chunks::<40>()
+            .0
+            .iter()
+            .any(|s| &s[..8] == b".linux\0\0" && read_u32_le(s, 16).is_some_and(|n| n > 0)),
         osrel_section,
     })
 }

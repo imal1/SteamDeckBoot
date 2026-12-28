@@ -1,6 +1,6 @@
 use boot_config::boot_option::{
-    EFI_GLOBAL_VARIABLE_GUID_STR, EFI_VARIABLE_NV_BS_RT, EfiLoadOption, LOAD_OPTION_ACTIVE,
-    append_file_path_node_bytes, decode_boot_order, encode_boot_order,
+    EFI_GLOBAL_VARIABLE_GUID_STR, EFI_VARIABLE_NV_BS_RT, EfiLoadOption,
+    append_file_path_node_bytes, decode_boot_next, decode_boot_order, encode_boot_order,
     extract_load_option_gpt_uuid_and_path, format_boot_var_name,
 };
 use boot_config::handoff::{
@@ -163,6 +163,9 @@ impl<P: HelperPlatform> HelperCore<P> {
         let selected_esp = select_host_esp(&candidates);
         let host_esp = match &selected_esp {
             Ok(cand) => {
+                if let Err(err) = crate::snapshots::require_committed(self, cand) {
+                    blockers.push(err.to_string());
+                }
                 if cand.free_bytes < MIN_ESP_FREE_BYTES {
                     blockers.push(format!(
                         "Host ESP ({}) has insufficient free space: {} bytes free, require at least {} bytes",
@@ -276,6 +279,7 @@ impl<P: HelperPlatform> HelperCore<P> {
             let candidates = self.platform.probe().probe_esp_candidates()?;
             let esp = select_host_esp(&candidates)
                 .map_err(|detail| HelperError::HostEspInvalid { detail })?;
+            crate::snapshots::require_committed(self, &esp)?;
             if esp.free_bytes < MIN_ESP_FREE_BYTES {
                 return Err(HelperError::EspInsufficientSpace {
                     available_bytes: esp.free_bytes,
@@ -302,32 +306,28 @@ impl<P: HelperPlatform> HelperCore<P> {
                     .to_owned(),
                 (None, None) => boot_config::BootConfig::default().to_toml(),
             };
-            let config = guard_config::<P>(&esp, &config, request.enable_boot_guard)?;
+            let config = guard_config::<P>(&esp, &config, request.enable_boot_guard, None)?;
             let write_config = existing_config.as_deref() != Some(config.as_bytes());
 
             let efi_sha256 = sha256_hex(&efi_bytes);
-            let installed_efi_path = self.platform.esp().atomic_write_deckboot_file(
+            let installed_efi_path = audit.write_esp(
+                self.platform.esp(),
                 &esp,
                 DECKBOOT_EFI_FILENAME,
                 &efi_bytes,
                 &efi_sha256,
             )?;
 
-            audit.changes.push(format!(
-                "esp:write:{installed_efi_path}:sha256={efi_sha256}"
-            ));
             if write_config {
                 let cfg_bytes = config.as_bytes();
                 let cfg_sha = sha256_hex(cfg_bytes);
-                self.platform.esp().atomic_write_deckboot_file(
+                audit.write_esp(
+                    self.platform.esp(),
                     &esp,
                     DECKBOOT_CONFIG_FILENAME,
                     cfg_bytes,
                     &cfg_sha,
                 )?;
-                audit.changes.push(format!(
-                    "esp:write:{DECKBOOT_CONFIG_FILENAME}:sha256={cfg_sha}"
-                ));
             }
 
             let part_uuid =
@@ -359,22 +359,29 @@ impl<P: HelperPlatform> HelperCore<P> {
             };
 
             let boot_var_name = format_boot_var_name(deckboot_boot_num);
+            audit.intent(format!("nvram:write:{boot_var_name}"))?;
             self.platform.firmware().write_var(
                 EFI_GLOBAL_VARIABLE_GUID_STR,
                 &boot_var_name,
                 EFI_VARIABLE_NV_BS_RT,
                 &encoded_opt,
             )?;
-            audit.changes.push(format!("nvram:write:{boot_var_name}"));
+            audit.record(format!("nvram:write:{boot_var_name}"))?;
 
             let current_order = read_boot_order(self.platform.firmware())?;
             let mut new_order = Vec::with_capacity(current_order.len() + 1);
             new_order.push(deckboot_boot_num);
             for num in current_order {
-                if num != deckboot_boot_num && !new_order.contains(&num) {
+                if num != deckboot_boot_num
+                    && !new_order.contains(&num)
+                    && !existing_entries
+                        .iter()
+                        .any(|entry| entry.boot_num == num && entry.is_ephemeral)
+                {
                     new_order.push(num);
                 }
             }
+            audit.intent("nvram:write:BootOrder")?;
             self.platform.firmware().write_var(
                 EFI_GLOBAL_VARIABLE_GUID_STR,
                 "BootOrder",
@@ -382,20 +389,20 @@ impl<P: HelperPlatform> HelperCore<P> {
                 &encode_boot_order(&new_order),
             )?;
 
-            audit
-                .changes
-                .push(format!("nvram:write:BootOrder={new_order:?}"));
+            audit.record(format!("nvram:write:BootOrder={new_order:?}"))?;
+            audit.intent("service:deploy")?;
             let deployed = self
                 .platform
                 .service()
                 .deploy_helper_and_units(request.enable_boot_guard)?;
 
-            audit.changes.push(format!(
+            audit.record(format!(
                 "service:deploy:boot_guard={}",
                 deployed.boot_guard_enabled
-            ));
+            ))?;
+            audit.intent("state:write:install_state.json")?;
             self.save_expected_efi_hash(&efi_sha256)?;
-            audit.changes.push("state:write:install_state.json".into());
+            audit.record("state:write:install_state.json".into())?;
             audit.details = format!("Installed DeckBoot onto Host ESP {}", esp.mount_path);
             Ok(InstallReport {
                 host_esp_path: esp.mount_path,
@@ -419,13 +426,11 @@ impl<P: HelperPlatform> HelperCore<P> {
     pub fn uninstall(&self, request: UninstallRequest) -> Result<UninstallReport, HelperError> {
         self.audited("uninstall", |audit| {
         let candidates = self.platform.probe().probe_esp_candidates()?;
-        let selected_esp = select_host_esp(&candidates);
-        let entries = enumerate_boot_entries(self.platform.firmware(), selected_esp.as_ref().ok())?;
-        let native_nums: Vec<u16> = entries
-            .iter()
-            .filter(|e| e.is_native_os)
-            .map(|e| e.boot_num)
-            .collect();
+        let esp = select_host_esp(&candidates).map_err(|detail|HelperError::HostEspInvalid {detail})?;
+        crate::snapshots::require_committed(self,&esp)?;
+        let fw = self.platform.firmware();
+        let entries = enumerate_boot_entries(fw,Some(&esp))?;
+        let native_nums = verified_native_slots(self.platform.esp(),&esp,&entries);
 
         if native_nums.is_empty() {
             return Err(HelperError::NoNativeBootEntry {
@@ -462,6 +467,7 @@ impl<P: HelperPlatform> HelperCore<P> {
         }
 
         // CRITICAL INVARIANT: Persist restored BootOrder BEFORE deleting anything!
+        audit.intent("nvram:write:BootOrder")?;
         self.platform.firmware().write_var(
             EFI_GLOBAL_VARIABLE_GUID_STR,
             "BootOrder",
@@ -469,32 +475,52 @@ impl<P: HelperPlatform> HelperCore<P> {
             &encode_boot_order(&restored_order),
         )?;
 
-        audit.changes.push(format!("nvram:write:BootOrder={restored_order:?}"));
-        for &num in &deckboot_nums {
-            self.platform
-                .firmware()
-                .delete_var(EFI_GLOBAL_VARIABLE_GUID_STR, &format_boot_var_name(num))?;
-            audit.changes.push(format!("nvram:delete:Boot{num:04X}"));
+        audit.record(format!("nvram:write:BootOrder={restored_order:?}"))?;
+        let actual = read_boot_order(fw)?;
+        let current_entries = enumerate_boot_entries(fw,Some(&esp))?;
+        if actual != restored_order || !verified_native_slots(self.platform.esp(),&esp,&current_entries)
+            .iter().any(|num| actual.contains(num) && native_nums.contains(num)) {
+            return Err(HelperError::FirmwareIo {detail:"failed to verify restored BootOrder with a usable native loader".into()});
         }
-        for &num in &ephemeral_nums {
-            self.platform
-                .firmware()
-                .delete_var(EFI_GLOBAL_VARIABLE_GUID_STR, &format_boot_var_name(num))?;
-            audit.changes.push(format!("nvram:delete:Boot{num:04X}"));
+        for num in deckboot_nums.iter().chain(&ephemeral_nums) {
+            if !current_entries.iter().any(|e| e.boot_num==*num && (e.is_deckboot || e.is_ephemeral) && entries.contains(e)) {
+                return Err(HelperError::FirmwareIo { detail:format!("ownership of Boot{num:04X} changed during uninstall")});
+            }
+        }
+        if crate::diagnostics::read_boot_next(fw)?.is_some_and(|n| deckboot_nums.contains(&n)||ephemeral_nums.contains(&n)) {
+            audit.intent("nvram:delete:BootNext")?;
+            fw.delete_var(EFI_GLOBAL_VARIABLE_GUID_STR,"BootNext")?;
+            audit.record("nvram:delete:BootNext".into())?;
+            if fw.read_var(EFI_GLOBAL_VARIABLE_GUID_STR,"BootNext")?.is_some() {
+                return Err(HelperError::FirmwareIo {detail:"failed to verify BootNext removal".into()});
+            }
+        }
+        for &num in deckboot_nums.iter().chain(&ephemeral_nums) {
+            audit.intent(format!("nvram:delete:Boot{num:04X}"))?;
+            fw.delete_var(EFI_GLOBAL_VARIABLE_GUID_STR, &format_boot_var_name(num))?;
+            audit.record(format!("nvram:delete:Boot{num:04X}"))?;
         }
 
-        let removed_esp_dir = match selected_esp {
-            Ok(esp) => self.platform.esp().remove_deckboot_dir(&esp)?,
-            Err(_) => false,
-        };
-
-        if removed_esp_dir { audit.changes.push("esp:remove:EFI/deckboot".into()); }
+        audit.intent("esp:remove:EFI/deckboot")?;
+        let removed_esp_dir = self.platform.esp().remove_deckboot_dir(&esp)?;
+        if removed_esp_dir { audit.record("esp:remove:EFI/deckboot".into())?; }
+        audit.intent("state:remove:install_state.json")?;
         self.clear_expected_efi_hash()?;
-        audit.changes.push("state:remove:install_state.json".into());
-        let removed_svc = self
-            .platform
-            .service()
-            .remove_service_and_helper(request.keep_snapshots)?;
+        audit.record("state:remove:install_state.json".into())?;
+        audit.intent("service:remove")?;
+        let service = self.platform.service();
+        let removed_svc = match service.remove_service_and_helper(request.keep_snapshots) {
+            Ok(info) => info,
+            Err(error) => {
+                // A later cleanup step (e.g. stopping the socket) can fail after disabling the guard.
+                let observed = match service.is_boot_guard_enabled() {
+                    Ok(enabled) => enabled.to_string(),
+                    Err(err) => format!("unknown ({err})"),
+                };
+                audit.record(format!("service:guard:enabled={observed} after failed removal"))?;
+                return Err(error);
+            }
+        };
 
         let report = UninstallReport {
             restored_boot_order: restored_order,
@@ -503,9 +529,10 @@ impl<P: HelperPlatform> HelperCore<P> {
             removed_esp_dir,
             removed_units: removed_svc.removed_units,
             removed_helper_dir: removed_svc.removed_helper_dir,
+            cleanup_pending_reboot: removed_svc.cleanup_pending_reboot,
             snapshots_preserved: removed_svc.snapshots_preserved,
         };
-        audit.changes.push(format!("service:remove:{:?}:keep_snapshots={}", report.removed_units, report.snapshots_preserved));
+        audit.record(format!("service:remove:{:?}:keep_snapshots={}:removed_helper_dir={}:cleanup_pending_reboot={}", report.removed_units, report.snapshots_preserved, report.removed_helper_dir, report.cleanup_pending_reboot))?;
         Ok(report)
         })
     }
@@ -513,46 +540,73 @@ impl<P: HelperPlatform> HelperCore<P> {
     /// Enables or disables the optional Boot Guard service without altering other OS boot entries.
     pub fn set_boot_guard(&self, enabled: bool) -> Result<BootGuardReport, HelperError> {
         self.audited("set_boot_guard", |audit| {
-            let candidates = self.platform.probe().probe_esp_candidates()?;
-            let esp = select_host_esp(&candidates)
-                .map_err(|detail| HelperError::HostEspInvalid { detail })?;
-            let previous = self
-                .platform
-                .esp()
-                .read_deckboot_file(&esp, DECKBOOT_CONFIG_FILENAME)?;
-            let text = match previous.as_deref() {
-                Some(data) => std::str::from_utf8(data)
-                    .map_err(|e| HelperError::InvalidConfig {
-                        detail: e.to_string(),
-                    })?
-                    .to_owned(),
-                None => boot_config::BootConfig::default().to_toml(),
-            };
-            let updated = guard_config::<P>(&esp, &text, enabled)?;
             let service = self.platform.service();
-            let was_enabled = service.is_boot_guard_enabled()?;
-            let report = service.set_boot_guard_enabled(enabled)?;
-            audit.changes.push(format!(
+            // Disabling the service must never depend on a healthy or writable ESP.
+            let prepare = || -> Result<_, HelperError> {
+                let candidates = self.platform.probe().probe_esp_candidates()?;
+                let esp = select_host_esp(&candidates)
+                    .map_err(|detail| HelperError::HostEspInvalid { detail })?;
+                crate::snapshots::require_committed(self, &esp)?;
+                let previous = self
+                    .platform
+                    .esp()
+                    .read_deckboot_file(&esp, DECKBOOT_CONFIG_FILENAME)?;
+                let text = match previous {
+                    Some(data) => {
+                        String::from_utf8(data).map_err(|e| HelperError::InvalidConfig {
+                            detail: e.to_string(),
+                        })?
+                    }
+                    None => boot_config::BootConfig::default().to_toml(),
+                };
+                let updated = guard_config::<P>(&esp, &text, enabled, None)?;
+                Ok((esp, (text != updated).then_some(updated)))
+            };
+            let prepared = enabled.then(prepare).transpose()?;
+            let was_enabled = enabled && service.is_boot_guard_enabled()?;
+            audit.intent(format!("service:guard:enabled={enabled}"))?;
+            let mut report = service.set_boot_guard_enabled(enabled)?;
+            if report.enabled != enabled || service.is_boot_guard_enabled()? != enabled {
+                return Err(HelperError::ServiceIo {
+                    detail: format!("Boot Guard did not reach enabled={enabled}"),
+                });
+            }
+            audit.record(format!(
                 "service:{}:enabled={}",
                 report.unit_name, report.enabled
-            ));
-            if text != updated {
-                let hash = sha256_hex(updated.as_bytes());
-                if let Err(err) = self.platform.esp().atomic_write_deckboot_file(
-                    &esp,
-                    DECKBOOT_CONFIG_FILENAME,
-                    updated.as_bytes(),
-                    &hash,
-                ) {
-                    service.set_boot_guard_enabled(was_enabled)?;
-                    audit
-                        .changes
-                        .push(format!("service:reverted:enabled={was_enabled}"));
+            ))?;
+            let sync = prepared
+                .map(Ok)
+                .unwrap_or_else(prepare)
+                .and_then(|(esp, updated)| {
+                    if let Some(text) = updated {
+                        let hash = sha256_hex(text.as_bytes());
+                        audit.write_esp(
+                            self.platform.esp(),
+                            &esp,
+                            DECKBOOT_CONFIG_FILENAME,
+                            text.as_bytes(),
+                            &hash,
+                        )?;
+                    }
+                    Ok(())
+                });
+            match sync {
+                Ok(()) => report.config_synced = true,
+                Err(err) if !enabled => {
+                    audit.details = format!(
+                        "Boot Guard disabled. Host ESP configuration not synchronized: {err}"
+                    );
+                    report.warning = Some(audit.details.clone());
+                }
+                Err(err) => {
+                    if !was_enabled {
+                        audit.intent("service:revert:enabled=false")?;
+                        service.set_boot_guard_enabled(false)?;
+                        audit.record("service:reverted:enabled=false".into())?;
+                    }
                     return Err(err);
                 }
-                audit.changes.push(format!(
-                    "esp:write:{DECKBOOT_CONFIG_FILENAME}:sha256={hash}"
-                ));
             }
             Ok(report)
         })
@@ -564,24 +618,24 @@ impl<P: HelperPlatform> HelperCore<P> {
             let candidates = self.platform.probe().probe_esp_candidates()?;
             let esp = select_host_esp(&candidates)
                 .map_err(|detail| HelperError::HostEspInvalid { detail })?;
+            crate::snapshots::require_committed(self, &esp)?;
 
             let config = guard_config::<P>(
                 &esp,
                 toml_content,
                 self.platform.service().is_boot_guard_enabled()?,
+                None,
             )?;
             let bytes = config.as_bytes();
             let sha256 = sha256_hex(bytes);
-            let config_path = self.platform.esp().atomic_write_deckboot_file(
+            let config_path = audit.write_esp(
+                self.platform.esp(),
                 &esp,
                 DECKBOOT_CONFIG_FILENAME,
                 bytes,
                 &sha256,
             )?;
 
-            audit
-                .changes
-                .push(format!("esp:write:{config_path}:sha256={sha256}"));
             Ok(WriteConfigReport {
                 config_path,
                 bytes_written: bytes.len() as u64,
@@ -659,6 +713,10 @@ pub fn validate_uefi_pe32_plus(bytes: &[u8]) -> Result<(), HelperError> {
             ),
         });
     }
+    uefi_pe_sections(bytes, bytes.len() as u64).map(|_| ())
+}
+
+fn uefi_pe_sections(bytes: &[u8], file_size: u64) -> Result<&[u8], HelperError> {
     if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
         return Err(HelperError::InvalidEfiImage {
             detail: "missing DOS MZ header".to_string(),
@@ -675,9 +733,10 @@ pub fn validate_uefi_pe32_plus(bytes: &[u8]) -> Result<(), HelperError> {
         detail: "invalid PE header offset".to_string(),
     })?;
 
-    if pe_offset
-        .checked_add(24)
-        .is_none_or(|end| end > bytes.len())
+    if pe_offset < 0x40
+        || pe_offset
+            .checked_add(24)
+            .is_none_or(|end| end > bytes.len())
         || &bytes[pe_offset..pe_offset + 4] != b"PE\0\0"
     {
         return Err(HelperError::InvalidEfiImage {
@@ -723,7 +782,87 @@ pub fn validate_uefi_pe32_plus(bytes: &[u8]) -> Result<(), HelperError> {
         });
     }
 
-    Ok(())
+    boot_config::pe::check_layout(bytes, file_size, opt_offset, opt_size).map_err(|err| {
+        HelperError::InvalidEfiImage {
+            detail: format!("invalid PE layout: {err:?}"),
+        }
+    })
+}
+
+fn verified_native_slots(
+    files: &impl EspBackend,
+    esp: &HostEspCandidate,
+    entries: &[FirmwareBootEntryInfo],
+) -> Vec<u16> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            if !entry.is_native_os || !on_partition(entry.gpt_part_uuid.as_deref(), esp) {
+                return None;
+            }
+            let rel = entry
+                .efi_file_path
+                .as_ref()?
+                .strip_prefix('\\')?
+                .replace('\\', "/");
+            let (header, size) = files.native_efi_header(esp, &rel).ok()??;
+            let sections = uefi_pe_sections(&header, size).ok()?;
+            if rel.to_ascii_lowercase().starts_with("efi/linux/")
+                && !sections
+                    .as_chunks::<40>()
+                    .0
+                    .iter()
+                    .any(|sec| &sec[..8] == b".linux\0\0" && sec[16..20] != [0; 4])
+            {
+                return None;
+            }
+            Some(entry.boot_num)
+        })
+        .collect()
+}
+
+fn is_stage_one_loader(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    match lower.split('\\').collect::<Vec<_>>().as_slice() {
+        ["", "efi", "steamos", "steamcl.efi"]
+        | ["", "efi", "microsoft", "boot", "bootmgfw.efi"] => true,
+        ["", "efi", "linux", name] => name.len() > 4 && name.ends_with(".efi"),
+        [
+            "",
+            "efi",
+            vendor,
+            "shimx64.efi"
+            | "grubx64.efi"
+            | "systemd-bootx64.efi"
+            | "refind_x64.efi"
+            | "limine_x64.efi",
+        ] => !matches!(
+            *vendor,
+            "tools" | "deckboot" | "steamos" | "microsoft" | "boot"
+        ),
+        _ => false,
+    }
+}
+
+pub(crate) fn hd_matches_host(path: &[u8], esp: &HostEspCandidate) -> bool {
+    let mut nodes = path;
+    while let Some(header) = nodes.get(..4) {
+        let len = usize::from(u16::from_le_bytes([header[2], header[3]]));
+        if len < 4 || len > nodes.len() {
+            return false;
+        }
+        if header[..2] == [4, 1] {
+            return len == 42
+                && nodes[4..8] == esp.partition_number.to_le_bytes()
+                && nodes[8..16] == esp.partition_start_lba.to_le_bytes()
+                && nodes[16..24] == esp.partition_size_lba.to_le_bytes();
+        }
+        if header[0] == 3 && matches!(header[1], 5 | 15 | 16 | 26) {
+            return false;
+        }
+        nodes = &nodes[len..];
+    }
+    false
 }
 
 pub(crate) fn validate_config_toml(
@@ -753,7 +892,15 @@ pub(crate) fn choose_deckboot_boot_slot(
     fw: &impl FirmwareBackend,
     existing_nums: &[u16],
 ) -> Result<u16, HelperError> {
-    let is_occupied = |n: u16| existing_nums.contains(&n);
+    let order = read_boot_order(fw)?;
+    let next = fw
+        .read_var(EFI_GLOBAL_VARIABLE_GUID_STR, "BootNext")?
+        .map(|rec| decode_boot_next(&rec.data))
+        .transpose()
+        .map_err(|_| HelperError::FirmwareIo {
+            detail: "invalid BootNext slot".into(),
+        })?;
+    let is_occupied = |n: u16| existing_nums.contains(&n) || order.contains(&n) || next == Some(n);
     // Prefer standard OS range first; skip Insyde firmware range 0x2000..=0x2FFF and keep
     // 0x0080..=0x00FF as last resort since DeckBoot reserves that range for Ephemeral Boot Slot.
     let ranges = [
@@ -796,6 +943,18 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Validates a single [`HostEspCandidate`] against ADR-0001 / ADR-0002 Host ESP safety boundaries.
 pub fn validate_host_esp_candidate(candidate: &HostEspCandidate) -> Result<(), String> {
+    validate_host_identity(candidate)?;
+    if !candidate.writable {
+        return Err(format!(
+            "mount path '{}' is not writable",
+            candidate.mount_path
+        ));
+    }
+
+    Ok(())
+}
+
+fn validate_host_identity(candidate: &HostEspCandidate) -> Result<(), String> {
     let normalized_mount = normalize_mount_path(&candidate.mount_path);
     if normalized_mount.is_empty() {
         return Err("empty mount path".to_string());
@@ -848,10 +1007,41 @@ pub fn validate_host_esp_candidate(candidate: &HostEspCandidate) -> Result<(), S
         return Err("partition_number must be >= 1".to_string());
     }
 
-    if !candidate.writable {
+    if candidate.partition_start_lba == 0
+        || candidate.partition_size_lba == 0
+        || candidate
+            .partition_start_lba
+            .checked_add(candidate.partition_size_lba)
+            .is_none()
+    {
+        return Err("invalid GPT partition geometry".to_string());
+    }
+
+    let dev = candidate
+        .device_path
+        .as_deref()
+        .ok_or("missing host device")?;
+    // Live probes additionally verify the actual bus, OS disk and mount identity.
+    // A sandbox may remap a verified Volume GUID to a temporary directory.
+    let windows = crate::windows_logic::volume_device_open_path(dev).is_ok_and(|path| path == dev);
+    let steamos = normalized_mount.ends_with("/esp")
+        && dev
+            .strip_prefix("/dev/")
+            .and_then(|name| name.rsplit_once('p'))
+            .is_some_and(|(disk, number)| {
+                let digits = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+                number.parse::<u32>() == Ok(candidate.partition_number)
+                    && (disk.strip_prefix("mmcblk").is_some_and(digits)
+                        || disk
+                            .strip_prefix("nvme")
+                            .and_then(|v| v.split_once('n'))
+                            .is_some_and(|(controller, namespace)| {
+                                digits(controller) && digits(namespace)
+                            }))
+            });
+    if !windows && !steamos {
         return Err(format!(
-            "mount path '{}' is not writable",
-            candidate.mount_path
+            "unverified internal ESP device '{dev}' or mount '{normalized_mount}'"
         ));
     }
 
@@ -863,7 +1053,7 @@ pub(crate) fn select_host_esp(candidates: &[HostEspCandidate]) -> Result<HostEsp
     let mut rejections = Vec::new();
 
     for cand in candidates {
-        match validate_host_esp_candidate(cand) {
+        match validate_host_identity(cand) {
             Ok(()) => valid.push(cand),
             Err(reason) => rejections.push(format!("'{}': {reason}", cand.mount_path)),
         }
@@ -879,28 +1069,13 @@ pub(crate) fn select_host_esp(candidates: &[HostEspCandidate]) -> Result<HostEsp
         ));
     }
 
-    // Prefer canonical SteamOS `/esp` mount or GPT label `"esp"` if multiple valid ESPs exist.
-    if let Some(preferred) = valid.iter().find(|c| {
-        let m = normalize_mount_path(&c.mount_path);
-        m == "/esp" || m.ends_with("/esp")
-    }) {
-        return Ok((*preferred).clone());
-    }
-
-    if let Some(labeled) = valid.iter().find(|c| {
-        c.part_label
-            .as_deref()
-            .is_some_and(|l| l.eq_ignore_ascii_case("esp"))
-    }) {
-        return Ok((*labeled).clone());
-    }
-
     if valid.len() == 1 {
+        validate_host_esp_candidate(valid[0])?;
         return Ok(valid[0].clone());
     }
 
     Err(format!(
-        "ambiguous Host ESP candidates ({}); none matched canonical /esp or label 'esp'",
+        "ambiguous Host ESP candidates ({})",
         valid
             .iter()
             .map(|c| c.mount_path.as_str())
@@ -956,7 +1131,7 @@ pub(crate) fn enumerate_boot_entries(
             continue;
         };
 
-        let active = (opt.attributes & LOAD_OPTION_ACTIVE) != 0;
+        let active = opt.is_active_boot();
         let is_firmware_generic = (0x2000..=0x2FFF).contains(&boot_num);
         let is_ephemeral = !is_firmware_generic && opt.is_ephemeral();
         let (guid_bytes, efi_file_path) =
@@ -965,17 +1140,21 @@ pub(crate) fn enumerate_boot_entries(
         let own_path = efi_file_path
             .as_deref()
             .is_some_and(|p| p.eq_ignore_ascii_case(DECKBOOT_EFI_UEFI_PATH));
+        let on_host = host.is_some_and(|esp| {
+            on_partition(gpt_part_uuid.as_deref(), esp) && hd_matches_host(&opt.file_path_list, esp)
+        });
         let is_deckboot = active
             && !is_firmware_generic
             && !is_ephemeral
             && opt.description == NVRAM_BOOT_LABEL
             && own_path
-            && host.is_some_and(|esp| on_partition(gpt_part_uuid.as_deref(), esp));
+            && on_host;
         let is_native_os = active
             && !own_path
             && !is_ephemeral
             && !is_firmware_generic
-            && efi_file_path.as_deref().is_some_and(|p| !p.is_empty());
+            && efi_file_path.as_deref().is_some_and(is_stage_one_loader)
+            && on_host;
 
         out.push(FirmwareBootEntryInfo {
             boot_num,

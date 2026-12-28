@@ -11,14 +11,12 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use boot_config::{STATE_BIN_SIZE, UEFI_CONFIG_PATH, UEFI_STATE_PATH};
-use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, ScopedProtocol, SearchType};
+use boot_config::{STATE_BIN_SIZE, UEFI_STATE_PATH};
+use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, ScopedProtocol};
 use uefi::proto::ProtocolPointer;
-use uefi::proto::loaded_image::LoadedImage;
 use uefi::proto::media::block::BlockIO;
 use uefi::proto::media::file::{Directory, File, FileAttribute, FileInfo, FileMode};
 use uefi::proto::media::fs::SimpleFileSystem;
-use uefi::proto::media::partition::{GptPartitionType, PartitionInfo};
 use uefi::{CString16, Handle, Status};
 
 use crate::loop_guard::{StateBackendError, StateFileBackend, StateFileRead};
@@ -41,10 +39,11 @@ impl UefiStateFileBackend {
     }
 
     fn resolve_esp_handle(&mut self) -> Result<Handle, StateBackendError> {
-        if let Some(handle) = self.esp_handle {
-            return Ok(handle);
+        let handle = crate::uefi_discovery::verified_host_esp()
+            .map_err(|_| StateBackendError::NoEspVolume)?;
+        if self.esp_handle.is_some_and(|old| old != handle) {
+            return Err(StateBackendError::NoEspVolume);
         }
-        let handle = find_host_esp_handle().ok_or(StateBackendError::NoEspVolume)?;
         self.esp_handle = Some(handle);
         Ok(handle)
     }
@@ -92,8 +91,9 @@ impl StateFileBackend for UefiStateFileBackend {
     fn write_state_file(&mut self, bytes: &[u8; STATE_BIN_SIZE]) -> Result<(), StateBackendError> {
         let esp_handle = self.resolve_esp_handle()?;
 
-        if let Ok(blk) = open_protocol_get::<BlockIO>(esp_handle)
-            && blk.media().is_read_only()
+        if open_protocol_get::<BlockIO>(esp_handle)
+            .ok()
+            .is_none_or(|blk| blk.media().is_read_only())
         {
             return Err(StateBackendError::ReadOnly);
         }
@@ -158,84 +158,6 @@ fn ensure_directory_exists(root: &mut Directory, path: &str) -> Result<(), State
         }
         Err(err) => Err(map_uefi_state_err("inspect state directory", err.status())),
     }
-}
-
-fn find_host_esp_handle() -> Option<Handle> {
-    // 1. Prefer the exact volume DeckBoot itself was booted from (unless it is an A/B slot EFI).
-    if let Ok(loaded) = open_protocol_get::<LoadedImage>(boot::image_handle())
-        && let Some(dev_handle) = loaded.device()
-        && !is_ab_slot_efi_partition(dev_handle)
-        && open_protocol_get::<SimpleFileSystem>(dev_handle).is_ok()
-    {
-        return Some(dev_handle);
-    }
-
-    // 2. Fallback: scan SimpleFileSystem handles for a GPT EFI System Partition carrying
-    //    \EFI\deckboot\deckboot.toml or \EFI\deckboot, strictly excluding A/B Slot EFIs.
-    let handles = boot::locate_handle_buffer(SearchType::from_proto::<SimpleFileSystem>()).ok()?;
-    let mut fallback_esp: Option<Handle> = None;
-    for &handle in handles.iter() {
-        if is_ab_slot_efi_partition(handle) {
-            continue;
-        }
-        if !is_efi_system_partition(handle) {
-            continue;
-        }
-        if volume_has_path(handle, UEFI_CONFIG_PATH) || volume_has_path(handle, UEFI_DECKBOOT_DIR) {
-            return Some(handle);
-        }
-        if fallback_esp.is_none() {
-            fallback_esp = Some(handle);
-        }
-    }
-    fallback_esp
-}
-
-fn is_efi_system_partition(handle: Handle) -> bool {
-    let Ok(pinfo) = open_protocol_get::<PartitionInfo>(handle) else {
-        return false;
-    };
-    if pinfo.is_system() {
-        return true;
-    }
-    if let Some(gpt) = pinfo.gpt_partition_entry() {
-        let part_type = gpt.partition_type_guid;
-        return part_type == GptPartitionType::EFI_SYSTEM_PARTITION;
-    }
-    false
-}
-
-fn is_ab_slot_efi_partition(handle: Handle) -> bool {
-    let Ok(pinfo) = open_protocol_get::<PartitionInfo>(handle) else {
-        return false;
-    };
-    let Some(gpt) = pinfo.gpt_partition_entry() else {
-        return false;
-    };
-    let raw_name: [u16; 36] = gpt.partition_name;
-    let end = raw_name
-        .iter()
-        .position(|&u| u == 0)
-        .unwrap_or(raw_name.len());
-    let name: String = char::decode_utf16(raw_name[..end].iter().copied())
-        .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .collect();
-    let trimmed = name.trim();
-    trimmed.eq_ignore_ascii_case("efi-a") || trimmed.eq_ignore_ascii_case("efi-b")
-}
-
-fn volume_has_path(handle: Handle, path: &str) -> bool {
-    let Ok(path16) = CString16::try_from(path) else {
-        return false;
-    };
-    let Ok(mut sfs) = open_protocol_get::<SimpleFileSystem>(handle) else {
-        return false;
-    };
-    let Ok(mut root) = sfs.open_volume() else {
-        return false;
-    };
-    root.open(&path16, FileMode::Read, FileAttribute::empty())
-        .is_ok()
 }
 
 fn to_cstr16(path: &str) -> Result<CString16, StateBackendError> {

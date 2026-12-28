@@ -242,6 +242,9 @@ pub struct UninstallReport {
     pub removed_esp_dir: bool,
     pub removed_units: Vec<String>,
     pub removed_helper_dir: bool,
+    /// At least one helper file or directory is scheduled for removal at reboot.
+    #[serde(default)]
+    pub cleanup_pending_reboot: bool,
     pub snapshots_preserved: bool,
 }
 
@@ -250,6 +253,9 @@ pub struct UninstallReport {
 #[cfg_attr(target_os = "linux", derive(zlink::introspect::Type))]
 pub struct BootGuardReport {
     pub enabled: bool,
+    #[serde(default)]
+    pub config_synced: bool,
+    pub warning: Option<String>,
     pub unit_name: String,
 }
 
@@ -275,6 +281,7 @@ pub struct DeployedServiceInfo {
 pub struct RemovedServiceInfo {
     pub removed_units: Vec<String>,
     pub removed_helper_dir: bool,
+    pub cleanup_pending_reboot: bool,
     pub snapshots_preserved: bool,
 }
 

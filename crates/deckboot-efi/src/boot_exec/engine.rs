@@ -62,6 +62,9 @@ pub fn cleanup_ephemeral_boot_slots<B: BootExecBackend>(backend: &mut B) -> Ephe
         let Some(boot_num) = parse_boot_var_name(name) else {
             continue;
         };
+        if (0x2000..=0x2fff).contains(&boot_num) {
+            continue;
+        }
         let raw = match backend.get_variable(EFI_GLOBAL_VARIABLE_GUID, name) {
             Ok(Some((data, _))) => data,
             Ok(None) => continue,
@@ -86,64 +89,64 @@ pub fn cleanup_ephemeral_boot_slots<B: BootExecBackend>(backend: &mut B) -> Ephe
         return report;
     }
 
-    // Clear BootNext ONLY if it points to one of our ephemeral slots.
-    match backend.get_variable(EFI_GLOBAL_VARIABLE_GUID, VAR_BOOT_NEXT) {
-        Ok(Some((data, _))) => {
-            if let Ok(next_num) = decode_boot_next(&data)
-                && ephemeral_slots.contains(&next_num)
-            {
-                match backend.delete_variable(EFI_GLOBAL_VARIABLE_GUID, VAR_BOOT_NEXT) {
-                    Ok(()) => report.cleared_boot_next = true,
-                    Err(err) => report.warnings.push(format!(
-                        "failed to clear BootNext pointing to Boot{next_num:04X}: {}",
-                        err.message
-                    )),
-                }
-            }
+    let (mut order, next) = match boot_references(backend) {
+        Ok(refs) => refs,
+        Err(err) => {
+            report.warnings.push(err.message);
+            return report;
         }
-        Ok(None) => {}
-        Err(err) => report
-            .warnings
-            .push(format!("failed to read BootNext: {}", err.message)),
+    };
+    if next.is_some_and(|num| ephemeral_slots.contains(&num)) {
+        if let Err(err) = backend.delete_variable(EFI_GLOBAL_VARIABLE_GUID, VAR_BOOT_NEXT) {
+            report
+                .warnings
+                .push(format!("failed to clear BootNext: {}", err.message));
+            return report;
+        }
+        report.cleared_boot_next = true;
     }
 
-    // Defensively prune any ephemeral slot from BootOrder without disturbing any other entry.
-    match backend.get_variable(EFI_GLOBAL_VARIABLE_GUID, VAR_BOOT_ORDER) {
-        Ok(Some((data, _))) => {
-            if let Ok(order) = decode_boot_order(&data) {
-                let mut filtered = Vec::with_capacity(order.len());
-                for slot in order {
-                    if ephemeral_slots.contains(&slot) {
-                        report.pruned_from_boot_order.push(slot);
-                    } else {
-                        filtered.push(slot);
-                    }
-                }
-                if !report.pruned_from_boot_order.is_empty() {
-                    let encoded = encode_boot_order(&filtered);
-                    if let Err(err) = backend.set_variable(
-                        EFI_GLOBAL_VARIABLE_GUID,
-                        VAR_BOOT_ORDER,
-                        EFI_VARIABLE_NV_BS_RT,
-                        &encoded,
-                    ) {
-                        report.warnings.push(format!(
-                            "failed to prune ephemeral slot from BootOrder: {}",
-                            err.message
-                        ));
-                    }
-                }
-            }
+    let pruned: Vec<_> = order
+        .iter()
+        .copied()
+        .filter(|slot| ephemeral_slots.contains(slot))
+        .collect();
+    if !pruned.is_empty() {
+        order.retain(|slot| !ephemeral_slots.contains(slot));
+        if let Err(err) = backend.set_variable(
+            EFI_GLOBAL_VARIABLE_GUID,
+            VAR_BOOT_ORDER,
+            EFI_VARIABLE_NV_BS_RT,
+            &encode_boot_order(&order),
+        ) {
+            report.warnings.push(format!(
+                "failed to prune ephemeral slot from BootOrder: {}",
+                err.message
+            ));
+            return report;
         }
-        Ok(None) => {}
-        Err(err) => report
-            .warnings
-            .push(format!("failed to read BootOrder: {}", err.message)),
     }
+    // Never leave a dangling persistent reference that could promote a future temporary slot.
+    if !matches!(boot_references(backend), Ok((actual, pending)) if actual == order && pending.is_none_or(|num| !ephemeral_slots.contains(&num)))
+    {
+        report.warnings.push(String::from(
+            "could not verify BootOrder/BootNext after cleanup",
+        ));
+        return report;
+    }
+    report.pruned_from_boot_order = pruned;
 
     // Delete each identified ephemeral BootXXXX variable.
     for slot in ephemeral_slots {
         let var_name = format_boot_var_name(slot);
+        if !matches!(backend.get_variable(EFI_GLOBAL_VARIABLE_GUID,&var_name),
+            Ok(Some((raw,_))) if EfiLoadOption::decode(&raw).is_ok_and(|opt| opt.is_ephemeral()))
+        {
+            report
+                .warnings
+                .push(format!("cannot confirm ownership of {var_name}"));
+            continue;
+        }
         match backend.delete_variable(EFI_GLOBAL_VARIABLE_GUID, &var_name) {
             Ok(()) => report.removed_slots.push(slot),
             Err(err) => report.warnings.push(format!(
@@ -265,9 +268,9 @@ pub fn write_volatile_handoff<B: BootExecBackend>(
 
 /// Executes the primary **Chainload Path** (ADR-0005):
 /// 1. Constructs complete partition + `FilePath` `DevicePath`;
-/// 2. Writes strictly volatile Boot Handoff Metadata (zero NVRAM wear);
-/// 3. Disables the 5-minute UEFI firmware watchdog;
-/// 4. Calls `LoadImage(FromDevicePath)` + `StartImage`, unloading cleanly on error or return.
+/// 2. Disables the watchdog and loads from the complete device path;
+/// 3. Publishes volatile handoff metadata immediately before StartImage;
+/// 4. Unloads cleanly on error or return.
 pub fn execute_chainload<B: BootExecBackend>(
     backend: &mut B,
     target: &BootTarget,
@@ -289,7 +292,6 @@ pub fn execute_chainload<B: BootExecBackend>(
         })
     })?;
 
-    let handoff = write_volatile_handoff(backend, target, ctx, HandoffSource::Chainload);
     let _ = backend.disable_watchdog();
 
     let image_handle = backend
@@ -310,6 +312,7 @@ pub fn execute_chainload<B: BootExecBackend>(
             })
         })?;
 
+    let handoff = write_volatile_handoff(backend, target, ctx, HandoffSource::Chainload);
     match backend.start_image(image_handle) {
         Ok(()) => {
             let _ = backend.unload_image(image_handle);
@@ -320,6 +323,25 @@ pub fn execute_chainload<B: BootExecBackend>(
         }
         Err(backend_error) => {
             let _ = backend.unload_image(image_handle);
+            // Never erase persistent variables or values replaced by the child.
+            let payload = BootHandoffPayload {
+                version: ctx.version.clone(),
+                source: HandoffSource::Chainload,
+                loader_device_part_uuid: backend.loader_device_part_uuid(),
+                target_id: target.id.clone(),
+                target_part_uuid: target.partition.part_uuid_str.clone(),
+                time_init_usec: ctx.time_init_usec,
+                time_exec_usec: handoff.time_exec_usec,
+                loader_features: ctx.loader_features,
+            };
+            for var in build_handoff_variables(&payload) {
+                let guid = var.vendor.guid_bytes();
+                if matches!(backend.get_variable(guid,var.name),
+                    Ok(Some((data,attrs))) if data==var.data && attrs==var.attributes)
+                {
+                    let _ = backend.delete_variable(guid, var.name);
+                }
+            }
             let message = format!(
                 "Chainload StartImage failed for {} ({}): {}",
                 target.label, target.file_path, backend_error.message
@@ -389,6 +411,61 @@ pub enum BootExecutionError {
     BootNext(BootNextError),
 }
 
+fn boot_references<B: BootExecBackend>(
+    backend: &mut B,
+) -> Result<(Vec<u16>, Option<u16>), BootNextError> {
+    let mut read = |name| {
+        backend
+            .get_variable(EFI_GLOBAL_VARIABLE_GUID, name)
+            .map_err(|err| BootNextError {
+                message: format!("Cannot inspect {name}: {}", err.message),
+                backend_error: Some(err),
+            })
+    };
+    let order = read(VAR_BOOT_ORDER)?
+        .map(|(raw, _)| decode_boot_order(&raw))
+        .transpose()
+        .map_err(|_| BootNextError {
+            message: String::from("Invalid BootOrder"),
+            backend_error: None,
+        })?
+        .unwrap_or_default();
+    let next = read(VAR_BOOT_NEXT)?
+        .map(|(raw, _)| decode_boot_next(&raw))
+        .transpose()
+        .map_err(|_| BootNextError {
+            message: String::from("Invalid BootNext"),
+            backend_error: None,
+        })?;
+    Ok((order, next))
+}
+
+fn verify_boot_slot<B: BootExecBackend>(
+    backend: &mut B,
+    name: &str,
+    reused: bool,
+) -> Result<Option<(Vec<u8>, u32)>, BootNextError> {
+    let current = backend
+        .get_variable(EFI_GLOBAL_VARIABLE_GUID, name)
+        .map_err(|err| BootNextError {
+            message: format!("Cannot verify {name}: {}", err.message),
+            backend_error: Some(err),
+        })?;
+    if match &current {
+        None => !reused,
+        Some((data, _)) => {
+            reused && EfiLoadOption::decode(data).is_ok_and(|opt| opt.is_ephemeral())
+        }
+    } {
+        Ok(current)
+    } else {
+        Err(BootNextError {
+            message: format!("{name} ownership changed"),
+            backend_error: None,
+        })
+    }
+}
+
 /// Configures NVRAM `BootNext` (reusing a matching existing firmware `BootXXXX` entry when
 /// present, or exclusively allocating/reusing DeckBoot's single `DeckBoot-Temp` Ephemeral Boot
 /// Slot without modifying `BootOrder`) and writes volatile Boot Handoff Metadata, without
@@ -417,23 +494,29 @@ pub fn prepare_bootnext<B: BootExecBackend>(
     let mut matching_native_slot: Option<u16> = None;
     let mut occupied_slots: Vec<(u16, bool)> = Vec::new();
     let mut existing_ephemeral_slots: Vec<u16> = Vec::new();
+    let mut slot_undo = None;
 
     for name in &var_names {
         let Some(boot_num) = parse_boot_var_name(name) else {
             continue;
         };
-        let raw = match backend.get_variable(EFI_GLOBAL_VARIABLE_GUID, name) {
-            Ok(Some((data, _))) => data,
-            Ok(None) | Err(_) => {
-                occupied_slots.push((boot_num, false));
-                continue;
-            }
-        };
-
-        let Ok(opt) = EfiLoadOption::decode(&raw) else {
-            occupied_slots.push((boot_num, false));
+        if (0x2000..=0x2fff).contains(&boot_num) {
             continue;
-        };
+        }
+        let (raw, _) = backend
+            .get_variable(EFI_GLOBAL_VARIABLE_GUID, name)
+            .map_err(|err| BootNextError {
+                message: format!("Cannot inspect {name}: {}", err.message),
+                backend_error: Some(err),
+            })?
+            .ok_or_else(|| BootNextError {
+                message: format!("{name} disappeared during enumeration"),
+                backend_error: None,
+            })?;
+        let opt = EfiLoadOption::decode(&raw).map_err(|_| BootNextError {
+            message: format!("Cannot identify firmware entry {name}"),
+            backend_error: None,
+        })?;
 
         let is_eph = opt.is_ephemeral();
         occupied_slots.push((boot_num, is_eph));
@@ -453,6 +536,31 @@ pub fn prepare_bootnext<B: BootExecBackend>(
             BootNextSlotKind::ExistingFirmwareEntry(native_slot),
         )
     } else {
+        let (order, next) = boot_references(backend)?;
+        if existing_ephemeral_slots
+            .iter()
+            .any(|num| order.contains(num))
+        {
+            return Err(BootNextError {
+                message: String::from("Temporary slot still referenced by BootOrder"),
+                backend_error: None,
+            });
+        }
+        occupied_slots.extend(order.into_iter().chain(next).map(|num| (num, false)));
+        if next.is_some_and(|num| existing_ephemeral_slots.contains(&num)) {
+            backend
+                .delete_variable(EFI_GLOBAL_VARIABLE_GUID, VAR_BOOT_NEXT)
+                .map_err(|err| BootNextError {
+                    message: format!("Cannot clear stale BootNext: {}", err.message),
+                    backend_error: Some(err),
+                })?;
+            if boot_references(backend)?.1.is_some() {
+                return Err(BootNextError {
+                    message: String::from("BootNext was not cleared"),
+                    backend_error: None,
+                });
+            }
+        }
         let chosen = choose_ephemeral_boot_slot(&occupied_slots).ok_or_else(|| BootNextError {
             message: String::from(
                 "No free UEFI BootXXXX slot available for DeckBoot Ephemeral Boot Slot",
@@ -461,11 +569,20 @@ pub fn prepare_bootnext<B: BootExecBackend>(
         })?;
         let reused_existing = existing_ephemeral_slots.contains(&chosen);
 
-        // Enforce single-slot exclusivity: remove any extra stale ephemeral slots first.
+        // Re-read the canonical name before modifying a slot. Enumeration may
+        // have missed a variable or a firmware update may have replaced it.
+        let slot_name = format_boot_var_name(chosen);
+        let previous = verify_boot_slot(backend, &slot_name, reused_existing)?;
         for extra in existing_ephemeral_slots {
             if extra != chosen {
-                let _ =
-                    backend.delete_variable(EFI_GLOBAL_VARIABLE_GUID, &format_boot_var_name(extra));
+                let name = format_boot_var_name(extra);
+                verify_boot_slot(backend, &name, true)?;
+                backend
+                    .delete_variable(EFI_GLOBAL_VARIABLE_GUID, &name)
+                    .map_err(|err| BootNextError {
+                        message: format!("Cannot remove stale {name}: {}", err.message),
+                        backend_error: Some(err),
+                    })?;
             }
         }
 
@@ -474,7 +591,6 @@ pub fn prepare_bootnext<B: BootExecBackend>(
             message: format!("Failed to encode ephemeral EFI_LOAD_OPTION: {err:?}"),
             backend_error: None,
         })?;
-        let slot_name = format_boot_var_name(chosen);
         backend
             .set_variable(
                 EFI_GLOBAL_VARIABLE_GUID,
@@ -490,6 +606,7 @@ pub fn prepare_bootnext<B: BootExecBackend>(
                 backend_error: Some(err),
             })?;
 
+        slot_undo = Some((slot_name, previous, encoded));
         (
             chosen,
             BootNextSlotKind::EphemeralSlot {
@@ -500,17 +617,32 @@ pub fn prepare_bootnext<B: BootExecBackend>(
     };
 
     let boot_next_bytes = encode_boot_next(boot_num);
-    backend
-        .set_variable(
-            EFI_GLOBAL_VARIABLE_GUID,
-            VAR_BOOT_NEXT,
-            EFI_VARIABLE_NV_BS_RT,
-            &boot_next_bytes,
-        )
-        .map_err(|err| BootNextError {
-            message: format!("Failed to write BootNext=0x{boot_num:04X}: {}", err.message),
+    if let Err(err) = backend.set_variable(
+        EFI_GLOBAL_VARIABLE_GUID,
+        VAR_BOOT_NEXT,
+        EFI_VARIABLE_NV_BS_RT,
+        &boot_next_bytes,
+    ) {
+        let mut message = format!("Failed to write BootNext=0x{boot_num:04X}: {}", err.message);
+        if let Some((name, previous, written)) = slot_undo {
+            let restored = matches!(backend.get_variable(EFI_GLOBAL_VARIABLE_GUID,&name),
+                Ok(Some((data,_))) if data == written)
+                && match previous {
+                    Some((raw, attrs)) => {
+                        backend.set_variable(EFI_GLOBAL_VARIABLE_GUID, &name, attrs, &raw)
+                    }
+                    None => backend.delete_variable(EFI_GLOBAL_VARIABLE_GUID, &name),
+                }
+                .is_ok();
+            if !restored {
+                message.push_str(&format!("; could not roll back {name}"));
+            }
+        }
+        return Err(BootNextError {
+            message,
             backend_error: Some(err),
-        })?;
+        });
+    }
 
     let handoff = write_volatile_handoff(backend, target, ctx, HandoffSource::BootNext);
 
@@ -589,14 +721,32 @@ fn load_option_matches_target(
     target: &BootTarget,
     full_device_path: &[u8],
 ) -> bool {
+    if !opt.is_active_boot() {
+        return false;
+    }
+    if target.partition.has_cloned_guid() {
+        return !full_device_path.is_empty() && opt.file_path_list == full_device_path;
+    }
     let (opt_uuid, opt_path) = extract_load_option_gpt_uuid_and_path(&opt.file_path_list);
     if let (Some(opt_guid), Some(target_guid), Some(raw_opt_path)) =
         (opt_uuid, target.partition.part_uuid, opt_path)
     {
+        let facts = crate::discovery::inspect_device_path(&opt.file_path_list);
         return opt_guid == target_guid
+            && facts.hard_drive.is_some_and(|hd| {
+                Some(hd.partition_number) == target.partition.partition_number
+                    && Some(hd.partition_start) == target.partition.partition_start
+                    && Some(hd.partition_size) == target.partition.partition_size
+            })
+            && (facts.disk_prefix.is_empty()
+                || facts.disk_prefix
+                    == crate::discovery::inspect_device_path(&target.partition.device_path_bytes)
+                        .disk_prefix)
             && canonical_uefi_path_key(&raw_opt_path) == target.canonical_path_key;
     }
-    !full_device_path.is_empty() && opt.file_path_list.as_slice() == full_device_path
+    target.partition.part_uuid.is_none()
+        && !full_device_path.is_empty()
+        && opt.file_path_list.as_slice() == full_device_path
 }
 
 /// Structured error returned when rebooting into UEFI/BIOS Firmware Setup UI fails.

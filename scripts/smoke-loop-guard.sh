@@ -3,6 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+# Feature-specific smoke binaries must never replace the production EFI.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/smoke-${0##*/}"
 
 usage() {
   cat <<'EOF'
@@ -183,8 +185,8 @@ cargo build \
   --features smoke-chainload-target \
   "${PROFILE_FLAGS[@]}"
 
-DECKBOOT_EFI="${REPO_ROOT}/target/x86_64-unknown-uefi/${PROFILE}/deckboot.efi"
-TARGET_EFI="${REPO_ROOT}/target/x86_64-unknown-uefi/${PROFILE}/smoke-chainload-target.efi"
+DECKBOOT_EFI="${CARGO_TARGET_DIR}/x86_64-unknown-uefi/${PROFILE}/deckboot.efi"
+TARGET_EFI="${CARGO_TARGET_DIR}/x86_64-unknown-uefi/${PROFILE}/smoke-chainload-target.efi"
 
 if [ ! -r "$DECKBOOT_EFI" ] || [ ! -r "$TARGET_EFI" ]; then
   echo "smoke-loop-guard: missing built EFI binaries" >&2
@@ -634,7 +636,7 @@ log_c1_b2 = run_qemu_boot(
     required_patterns=[
         (
             "unconfirmed guarded boot pause",
-            r'\[LOOP_GUARD_STARTUP\] decision=paused cause=unconfirmed_guarded_boot timeout=0 held_input=false banner="Boot-Loop Guard paused auto-boot: SteamOS did not confirm previous boot"',
+            r'\[LOOP_GUARD_STARTUP\] decision=paused cause=unconfirmed_guarded_boot timeout=0 held_input=false banner="Auto-boot paused: SteamOS did not confirm last boot"',
         ),
         ("manual Windows boot allowed", r'\[LOOP_GUARD_MANUAL_BOOT\] .*label="Windows Boot Manager" bootnext=false'),
         ("manual chainload ok", r'\[CHAINLOAD_TARGET_OK\] .*all_volatile=true'),

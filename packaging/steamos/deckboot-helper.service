@@ -1,7 +1,7 @@
 [Unit]
 Description=DeckBoot Privileged Helper Service (Varlink)
 Documentation=https://github.com/imal1/SteamDeckBoot
-Requires=deckboot-helper.socket
+Wants=deckboot-helper.socket
 After=local-fs.target
 
 [Service]

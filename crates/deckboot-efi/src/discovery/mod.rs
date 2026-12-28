@@ -100,6 +100,36 @@ pub struct PartitionMetadata {
     pub device_path_text: Option<String>,
 }
 
+impl PartitionMetadata {
+    /// Require positive GPT, bus, geometry and BlockIO evidence for the Host ESP.
+    #[must_use]
+    pub fn is_internal_esp(&self) -> bool {
+        let facts = inspect_device_path(&self.device_path_bytes);
+        self.partition_type == PartitionTypeKind::EfiSystem
+            && self.is_removable == Some(false)
+            && matches!(
+                facts.bus_hint,
+                DeviceBusHint::Nvme | DeviceBusHint::Emmc | DeviceBusHint::SataOrScsi
+            )
+            && !self.part_label.as_deref().is_some_and(|name| {
+                name.trim().eq_ignore_ascii_case("efi-a")
+                    || name.trim().eq_ignore_ascii_case("efi-b")
+            })
+            && facts.hard_drive.is_some_and(|hd| {
+                hd.gpt_part_uuid.is_some()
+                    && hd.gpt_part_uuid == self.part_uuid
+                    && hd.partition_number != 0
+                    && self
+                        .partition_number
+                        .is_none_or(|n| n == hd.partition_number)
+                    && hd.partition_start != 0
+                    && Some(hd.partition_start) == self.partition_start
+                    && hd.partition_size != 0
+                    && Some(hd.partition_size) == self.partition_size
+            })
+    }
+}
+
 /// Resolved partition identity attached to every discovered `BootTarget` for downstream
 /// Chainload (`#6`), BootNext (`#6`), Config (`#7`), and Boot-Loop Guard (`#8`) consumers.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -121,6 +151,13 @@ pub struct PartitionIdentity {
     pub device_path_bytes: Vec<u8>,
     /// Optional human-readable DevicePath text.
     pub device_path_text: Option<String>,
+}
+
+impl PartitionIdentity {
+    /// A GPT UUID present on more than one physical DevicePath in this scan.
+    pub(crate) fn has_cloned_guid(&self) -> bool {
+        self.part_uuid.is_some() && self.volume_key.contains('@')
+    }
 }
 
 /// A discovered, validated Stage-1 OS Loader (Boot Target).

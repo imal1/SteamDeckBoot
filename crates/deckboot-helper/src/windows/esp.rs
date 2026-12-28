@@ -5,18 +5,23 @@ use std::ffi::c_void;
 use std::fs;
 use std::io::Read;
 use std::mem::size_of;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
-use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, GetLastError, HANDLE};
+use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, GENERIC_READ, GetLastError, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, FindFirstVolumeW,
-    FindNextVolumeW, FindVolumeClose, GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW,
-    OPEN_EXISTING,
+    BusTypeAta, BusTypeMmc, BusTypeNvme, BusTypeSata, CreateFileW, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDiskFreeSpaceExW, GetDriveTypeW,
+    GetVolumeInformationW, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
-    DISK_GEOMETRY_EX, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_PARTITION_INFO_EX,
-    PARTITION_INFORMATION_EX, PARTITION_STYLE_GPT,
+    DISK_GEOMETRY_EX, DRIVE_LAYOUT_INFORMATION_EX, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+    IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_GET_PARTITION_INFO_EX,
+    IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY, PARTITION_INFORMATION_EX,
+    PARTITION_STYLE_GPT, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER,
+    STORAGE_PROPERTY_QUERY, StorageDeviceProperty,
 };
 use windows::Win32::System::SystemServices::FILE_READ_ONLY_VOLUME;
 use windows_core::{GUID, PCWSTR};
@@ -72,10 +77,18 @@ impl HostProbe for WindowsEspProbe {
             });
         }
         let path = Path::new(source_path);
-        let meta = fs::metadata(path).map_err(|e| HelperError::InvalidEfiImage {
+        crate::audit::check_private_path(path)?;
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)
+            .map_err(|e| HelperError::InvalidEfiImage {
+                detail: format!("cannot open source EFI '{}': {e}", path.display()),
+            })?;
+        let meta = file.metadata().map_err(|e| HelperError::InvalidEfiImage {
             detail: format!("cannot inspect source EFI '{}': {e}", path.display()),
         })?;
-        if !meta.is_file() {
+        if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
             return Err(HelperError::InvalidEfiImage {
                 detail: format!("source EFI '{}' is not a regular file", path.display()),
             });
@@ -89,9 +102,6 @@ impl HostProbe for WindowsEspProbe {
                 ),
             });
         }
-        let mut file = fs::File::open(path).map_err(|e| HelperError::InvalidEfiImage {
-            detail: format!("cannot open source EFI '{}': {e}", path.display()),
-        })?;
         let mut buf = Vec::with_capacity(meta.len() as usize);
         file.by_ref()
             .take((MAX_EFI_BYTES + 1) as u64)
@@ -104,6 +114,10 @@ impl HostProbe for WindowsEspProbe {
 }
 
 fn enumerate_windows_volumes() -> Result<Vec<RawWindowsVolumeInfo>, HelperError> {
+    let (disk, sector_bytes, esp_id) =
+        internal_system_disk().ok_or_else(|| HelperError::HostEspInvalid {
+            detail: "could not verify a non-removable internal Windows system disk".to_string(),
+        })?;
     let mut name_buf = [0u16; 1024];
     // SAFETY: `name_buf` is a writable UTF-16 buffer for `FindFirstVolumeW`.
     let handle =
@@ -115,7 +129,7 @@ fn enumerate_windows_volumes() -> Result<Vec<RawWindowsVolumeInfo>, HelperError>
     let mut volumes = Vec::new();
     loop {
         let vol_path = decode_utf16_until_nul(&name_buf);
-        if let Some(info) = inspect_windows_volume(&vol_path) {
+        if let Some(info) = inspect_windows_volume(&vol_path, disk, sector_bytes, esp_id) {
             volumes.push(info);
         }
 
@@ -135,15 +149,13 @@ fn enumerate_windows_volumes() -> Result<Vec<RawWindowsVolumeInfo>, HelperError>
     Ok(volumes)
 }
 
-fn inspect_windows_volume(vol_path: &str) -> Option<RawWindowsVolumeInfo> {
-    let device_open_path = volume_device_open_path(vol_path).ok()?;
-    let open_wide = to_wide_nul(&device_open_path).ok()?;
-
-    // SAFETY: Opening volume device with desired access `0` permits metadata IOCTLs cleanly.
+fn open_metadata_device(path: &str, access: u32) -> Option<OwnedHandle> {
+    let open_wide = to_wide_nul(path).ok()?;
+    // SAFETY: The path is NUL-terminated. Physical layout requires read access.
     let raw_handle = unsafe {
         CreateFileW(
             PCWSTR(open_wide.as_ptr()),
-            0,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             None,
             OPEN_EXISTING,
@@ -152,7 +164,155 @@ fn inspect_windows_volume(vol_path: &str) -> Option<RawWindowsVolumeInfo> {
         )
     }
     .ok()?;
-    let dev_handle = OwnedHandle::new(raw_handle);
+    Some(OwnedHandle::new(raw_handle))
+}
+
+fn disk_number(handle: HANDLE) -> Option<u32> {
+    let mut id = STORAGE_DEVICE_NUMBER::default();
+    let mut returned = 0u32;
+    // SAFETY: The owned device remains open and the buffer covers the full structure.
+    unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_GET_DEVICE_NUMBER,
+            None,
+            0,
+            Some((&raw mut id).cast()),
+            size_of::<STORAGE_DEVICE_NUMBER>() as u32,
+            Some(&mut returned),
+            None,
+        )
+    }
+    .ok()?;
+    (returned as usize == size_of::<STORAGE_DEVICE_NUMBER>() && id.DeviceNumber != u32::MAX)
+        .then_some(id.DeviceNumber)
+}
+
+// Check the physical GPT before relying on volume enumeration. An ESP may be
+// hidden, offline or unopenable and therefore missing from FindFirstVolume.
+fn system_esp_id(handle: HANDLE) -> Option<GUID> {
+    let mut buffer = vec![0u8; 128 * 1024];
+    let mut returned = 0;
+    // SAFETY: the whole output range remains writable for the duration of the IOCTL.
+    unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
+            None,
+            0,
+            Some(buffer.as_mut_ptr().cast()),
+            buffer.len() as u32,
+            Some(&mut returned),
+            None,
+        )
+    }
+    .ok()?;
+    let raw = buffer.get(..returned as usize)?;
+    if raw.len() < size_of::<DRIVE_LAYOUT_INFORMATION_EX>() {
+        return None;
+    }
+    // SAFETY: checked fixed header including the first entry. Variable entries below
+    // are individually bounds-checked and loaded with unaligned reads.
+    let layout = unsafe {
+        raw.as_ptr()
+            .cast::<DRIVE_LAYOUT_INFORMATION_EX>()
+            .read_unaligned()
+    };
+    if layout.PartitionStyle != PARTITION_STYLE_GPT.0 as u32 {
+        return None;
+    }
+    let mut entries = raw[std::mem::offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry)..]
+        .as_chunks::<{ size_of::<PARTITION_INFORMATION_EX>() }>()
+        .0
+        .iter();
+    let mut esp = None;
+    for _ in 0..layout.PartitionCount {
+        let entry = entries.next()?;
+        // SAFETY: chunks_exact guarantees a complete partition entry.
+        let part = unsafe {
+            entry
+                .as_ptr()
+                .cast::<PARTITION_INFORMATION_EX>()
+                .read_unaligned()
+        };
+        if part.PartitionStyle != PARTITION_STYLE_GPT {
+            return None;
+        }
+        // SAFETY: verified GPT union discriminator.
+        let gpt = unsafe { part.Anonymous.Gpt };
+        if gpt.PartitionType == PARTITION_SYSTEM_GUID && esp.replace(gpt.PartitionId).is_some() {
+            return None;
+        }
+    }
+    esp
+}
+
+fn internal_system_disk() -> Option<(u32, u32, GUID)> {
+    use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+    let mut dir = [0u16; 512];
+    // SAFETY: Windows writes to the bounded local buffer.
+    let count = unsafe { GetSystemWindowsDirectoryW(Some(&mut dir)) } as usize;
+    if !(3..dir.len()).contains(&count) || dir[1..3] != [b':' as u16, b'\\' as u16] {
+        return None;
+    }
+    let drive = char::from_u32(u32::from(dir[0])).filter(char::is_ascii_alphabetic)?;
+    let system = open_metadata_device(&format!(r"\\.\{drive}:"), 0)?;
+    let number = disk_number(system.raw())?;
+    let disk = open_metadata_device(&format!(r"\\.\PhysicalDrive{number}"), GENERIC_READ.0)?;
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceProperty,
+        QueryType: PropertyStandardQuery,
+        ..Default::default()
+    };
+    let mut returned = 0u32;
+    let mut buffer = [0u8; 4096];
+    // SAFETY: query and variable-length output remain allocated throughout the IOCTL.
+    unsafe {
+        DeviceIoControl(
+            disk.raw(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some((&raw const query).cast()),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            Some(buffer.as_mut_ptr().cast()),
+            buffer.len() as u32,
+            Some(&mut returned),
+            None,
+        )
+    }
+    .ok()?;
+    if (returned as usize) < size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+        return None;
+    }
+    // SAFETY: The returned buffer covers the fixed descriptor and may be unaligned.
+    let descriptor = unsafe {
+        buffer
+            .as_ptr()
+            .cast::<STORAGE_DEVICE_DESCRIPTOR>()
+            .read_unaligned()
+    };
+    if descriptor.RemovableMedia != 0
+        || ![BusTypeNvme, BusTypeMmc, BusTypeSata, BusTypeAta].contains(&descriptor.BusType)
+    {
+        return None;
+    }
+    Some((
+        number,
+        query_bytes_per_sector(disk.raw())?,
+        system_esp_id(disk.raw())?,
+    ))
+}
+
+fn inspect_windows_volume(
+    vol_path: &str,
+    system_disk: u32,
+    bytes_per_sector: u32,
+    esp_id: GUID,
+) -> Option<RawWindowsVolumeInfo> {
+    let device_open_path = volume_device_open_path(vol_path).ok()?;
+    let dev_handle = open_metadata_device(&device_open_path, 0)?;
+    if disk_number(dev_handle.raw())? != system_disk {
+        return None;
+    }
 
     let mut part_info = PARTITION_INFORMATION_EX::default();
     let mut bytes_returned = 0u32;
@@ -170,7 +330,7 @@ fn inspect_windows_volume(vol_path: &str) -> Option<RawWindowsVolumeInfo> {
         )
     }
     .is_ok();
-    if !ioctl_ok {
+    if !ioctl_ok || (bytes_returned as usize) < size_of::<PARTITION_INFORMATION_EX>() {
         return None;
     }
 
@@ -195,6 +355,9 @@ fn inspect_windows_volume(vol_path: &str) -> Option<RawWindowsVolumeInfo> {
 
     // SAFETY: `PartitionStyle == PARTITION_STYLE_GPT`, so the `Gpt` union variant is active.
     let gpt = unsafe { part_info.Anonymous.Gpt };
+    if gpt.PartitionType == PARTITION_SYSTEM_GUID && gpt.PartitionId != esp_id {
+        return None;
+    }
     let partition_type_guid = Some(format_windows_guid(&gpt.PartitionType));
     let partition_guid = Some(format_windows_guid(&gpt.PartitionId));
     let gpt_name = decode_utf16_until_nul(&gpt.Name);
@@ -204,16 +367,9 @@ fn inspect_windows_volume(vol_path: &str) -> Option<RawWindowsVolumeInfo> {
         Some(gpt_name)
     };
 
-    // Query sector size if available (only strictly needed for ESP candidates).
-    let bytes_per_sector = if gpt.PartitionType == PARTITION_SYSTEM_GUID {
-        query_bytes_per_sector(dev_handle.raw()).unwrap_or(DEFAULT_SECTOR_BYTES)
-    } else {
-        DEFAULT_SECTOR_BYTES
-    };
-
     let vol_wide = to_wide_nul(vol_path).ok()?;
     let (free_bytes, total_bytes) = query_volume_space(&vol_wide).unwrap_or((0, 0));
-    let read_only = query_volume_read_only(&vol_wide).unwrap_or(false);
+    let read_only = query_volume_read_only(&vol_wide).unwrap_or(true);
     // SAFETY: `vol_wide` is a valid NUL-terminated Volume GUID path ending with `\`.
     let drive_type = Some(unsafe { GetDriveTypeW(PCWSTR(vol_wide.as_ptr())) });
 
