@@ -156,7 +156,6 @@ pub(crate) fn run_silent_boot_guard<P: HelperPlatform>(
     let mut healed_actions = Vec::new();
     let mut warnings = Vec::new();
     let mut skipped_reasons = Vec::new();
-    let audit_changes = &mut audit.changes;
     let mut state_bin_confirmed = false;
 
     // Check all safety conditions before touching ESP or firmware.
@@ -229,11 +228,11 @@ pub(crate) fn run_silent_boot_guard<P: HelperPlatform>(
         });
     }
     if boot_guard_enabled && let Some(ref esp) = selected_esp {
-        match confirm_pending_state_bin(core, esp) {
+        match confirm_pending_state_bin(core, esp, audit) {
             Ok(Some(change_desc)) => {
                 state_bin_confirmed = true;
                 healed_actions.push(BootGuardAction::ConfirmedBootLoopState);
-                audit_changes.push(change_desc);
+                audit.record(change_desc)?;
             }
             Ok(None) => {}
             Err(warn_msg) => {
@@ -252,13 +251,9 @@ pub(crate) fn run_silent_boot_guard<P: HelperPlatform>(
         if let Some(next_num) = current_boot_next
             && ephemeral_nums.contains(&next_num)
         {
+            audit.intent("nvram:delete:BootNext")?;
             fw.delete_var(EFI_GLOBAL_VARIABLE_GUID_STR, "BootNext")?;
-            audit_changes.push(format!("nvram:delete:BootNext(0x{next_num:04X})"));
-        }
-        for &eph_num in &ephemeral_nums {
-            let var_name = format_boot_var_name(eph_num);
-            fw.delete_var(EFI_GLOBAL_VARIABLE_GUID_STR, &var_name)?;
-            audit_changes.push(format!("nvram:delete:{var_name}"));
+            audit.record(format!("nvram:delete:BootNext(0x{next_num:04X})"))?;
         }
         // Strip any ephemeral slots from BootOrder if they somehow appeared there.
         let cur_order = read_boot_order(fw)?;
@@ -267,13 +262,39 @@ pub(crate) fn run_silent_boot_guard<P: HelperPlatform>(
                 .into_iter()
                 .filter(|n| !ephemeral_nums.contains(n))
                 .collect();
+            audit.intent("nvram:write:BootOrder")?;
             fw.write_var(
                 EFI_GLOBAL_VARIABLE_GUID_STR,
                 "BootOrder",
                 EFI_VARIABLE_NV_BS_RT,
                 &encode_boot_order(&filtered),
             )?;
-            audit_changes.push(format!("nvram:write:BootOrder={filtered:?}"));
+            audit.record(format!("nvram:write:BootOrder={filtered:?}"))?;
+        }
+        if read_boot_next(fw)?.is_some_and(|n| ephemeral_nums.contains(&n))
+            || read_boot_order(fw)?
+                .iter()
+                .any(|n| ephemeral_nums.contains(n))
+        {
+            return Err(HelperError::FirmwareIo {
+                detail: "temporary slot remains referenced".into(),
+            });
+        }
+        for &num in &ephemeral_nums {
+            let name = format_boot_var_name(num);
+            if !fw
+                .read_var(EFI_GLOBAL_VARIABLE_GUID_STR, &name)?
+                .is_some_and(|rec| {
+                    EfiLoadOption::decode(&rec.data).is_ok_and(|option| option.is_ephemeral())
+                })
+            {
+                return Err(HelperError::FirmwareIo {
+                    detail: format!("ownership of {name} changed"),
+                });
+            }
+            audit.intent(format!("nvram:delete:{name}"))?;
+            fw.delete_var(EFI_GLOBAL_VARIABLE_GUID_STR, &name)?;
+            audit.record(format!("nvram:delete:{name}"))?;
         }
         healed_actions.push(BootGuardAction::CleanedStaleEphemeralSlot);
     }
@@ -309,13 +330,14 @@ pub(crate) fn run_silent_boot_guard<P: HelperPlatform>(
         let existing_nums = fw.list_boot_vars()?;
         let new_boot_num = choose_deckboot_boot_slot(fw, &existing_nums)?;
         let var_name = format_boot_var_name(new_boot_num);
+        audit.intent(format!("nvram:write:{var_name}"))?;
         fw.write_var(
             EFI_GLOBAL_VARIABLE_GUID_STR,
             &var_name,
             EFI_VARIABLE_NV_BS_RT,
             &encoded_opt,
         )?;
-        audit_changes.push(format!("nvram:write:{var_name}"));
+        audit.record(format!("nvram:write:{var_name}"))?;
 
         let cur_order = read_boot_order(fw)?;
         let mut new_order = Vec::with_capacity(cur_order.len() + 1);
@@ -325,13 +347,14 @@ pub(crate) fn run_silent_boot_guard<P: HelperPlatform>(
                 new_order.push(num);
             }
         }
+        audit.intent("nvram:write:BootOrder")?;
         fw.write_var(
             EFI_GLOBAL_VARIABLE_GUID_STR,
             "BootOrder",
             EFI_VARIABLE_NV_BS_RT,
             &encode_boot_order(&new_order),
         )?;
-        audit_changes.push(format!("nvram:write:BootOrder={new_order:?}"));
+        audit.record(format!("nvram:write:BootOrder={new_order:?}"))?;
         healed_actions.push(BootGuardAction::RecreatedDeckBootEntry);
     } else if initial_diag.has_code(DiagnosticCode::BootOrderHijacked)
         && initial_diag.deckboot_efi_valid
@@ -346,13 +369,14 @@ pub(crate) fn run_silent_boot_guard<P: HelperPlatform>(
                 new_order.push(num);
             }
         }
+        audit.intent("nvram:write:BootOrder")?;
         fw.write_var(
             EFI_GLOBAL_VARIABLE_GUID_STR,
             "BootOrder",
             EFI_VARIABLE_NV_BS_RT,
             &encode_boot_order(&new_order),
         )?;
-        audit_changes.push(format!("nvram:write:BootOrder={new_order:?}"));
+        audit.record(format!("nvram:write:BootOrder={new_order:?}"))?;
         healed_actions.push(BootGuardAction::RestoredBootOrderPriority);
     }
 
@@ -489,31 +513,32 @@ pub(crate) fn repair_steamos_boot_entry<P: HelperPlatform>(
         detail: format!("failed to encode SteamOS EFI_LOAD_OPTION: {e:?}"),
     })?;
 
-    let audit_changes = &mut audit.changes;
     let (steamos_boot_num, created_new_entry) = match existing_steamos {
         Some(existing) if existing.active => (existing.boot_num, false),
         Some(existing) => {
             let var_name = format_boot_var_name(existing.boot_num);
+            audit.intent(format!("nvram:write:{var_name}"))?;
             fw.write_var(
                 EFI_GLOBAL_VARIABLE_GUID_STR,
                 &var_name,
                 EFI_VARIABLE_NV_BS_RT,
                 &encoded_opt,
             )?;
-            audit_changes.push(format!("nvram:write:{var_name}(reactivated SteamOS)"));
+            audit.record(format!("nvram:write:{var_name}(reactivated SteamOS)"))?;
             (existing.boot_num, false)
         }
         None => {
             let existing_nums = fw.list_boot_vars()?;
             let new_num = choose_deckboot_boot_slot(fw, &existing_nums)?;
             let var_name = format_boot_var_name(new_num);
+            audit.intent(format!("nvram:write:{var_name}"))?;
             fw.write_var(
                 EFI_GLOBAL_VARIABLE_GUID_STR,
                 &var_name,
                 EFI_VARIABLE_NV_BS_RT,
                 &encoded_opt,
             )?;
-            audit_changes.push(format!("nvram:write:{var_name}(SteamOS)"));
+            audit.record(format!("nvram:write:{var_name}(SteamOS)"))?;
             (new_num, true)
         }
     };
@@ -528,13 +553,14 @@ pub(crate) fn repair_steamos_boot_entry<P: HelperPlatform>(
         } else {
             new_order.insert(0, steamos_boot_num);
         }
+        audit.intent("nvram:write:BootOrder")?;
         fw.write_var(
             EFI_GLOBAL_VARIABLE_GUID_STR,
             "BootOrder",
             EFI_VARIABLE_NV_BS_RT,
             &encode_boot_order(&new_order),
         )?;
-        audit_changes.push(format!("nvram:write:BootOrder={new_order:?}"));
+        audit.record(format!("nvram:write:BootOrder={new_order:?}"))?;
     }
 
     audit.details =
@@ -556,6 +582,7 @@ pub(crate) fn repair_steamos_boot_entry<P: HelperPlatform>(
 fn confirm_pending_state_bin<P: HelperPlatform>(
     core: &HelperCore<P>,
     esp: &HostEspCandidate,
+    audit: &mut AuditOperation,
 ) -> Result<Option<String>, String> {
     let raw_opt = core
         .platform()
@@ -659,10 +686,14 @@ fn confirm_pending_state_bin<P: HelperPlatform>(
         .map_err(|e| format!("encoded state.bin failed CRC self-check: {e}"))?;
 
     let expected_sha = sha256_hex(&encoded);
-    let written_path = core
-        .platform()
-        .esp()
-        .atomic_write_deckboot_file(esp, DECKBOOT_STATE_FILENAME, &encoded, &expected_sha)
+    let written_path = audit
+        .write_esp(
+            core.platform().esp(),
+            esp,
+            DECKBOOT_STATE_FILENAME,
+            &encoded,
+            &expected_sha,
+        )
         .map_err(|e| format!("failed to atomically confirm state.bin: {e}"))?;
 
     Ok(Some(format!(

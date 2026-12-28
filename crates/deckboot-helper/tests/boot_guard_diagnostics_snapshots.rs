@@ -166,6 +166,7 @@ struct TestEsp {
     /// Map of `(mount_path, lowercase_rel_path)` -> bytes.
     files: Mutex<BTreeMap<(String, String), Vec<u8>>>,
     fail_next_write_for: Mutex<Option<String>>,
+    fail_after_replace: Mutex<Option<String>>,
     unreadable_slot: std::sync::atomic::AtomicBool,
     interrupt_before_config: std::sync::atomic::AtomicBool,
 }
@@ -228,6 +229,17 @@ impl EspBackend for TestEsp {
             format!("efi/deckboot/{rel_name}").to_ascii_lowercase(),
         );
         self.files.lock().unwrap().insert(key, data.to_vec());
+        if self
+            .fail_after_replace
+            .lock()
+            .unwrap()
+            .take_if(|name| name == rel_name)
+            .is_some()
+        {
+            return Err(HelperError::StorageIo {
+                detail: "directory sync after rename failed".into(),
+            });
+        }
         Ok(format!(
             "{}/EFI/deckboot/{rel_name}",
             esp.mount_path.trim_end_matches('/')
@@ -478,7 +490,31 @@ fn audit_log_records_install_write_config_and_survives_torn_trailing_line() {
     core.set_boot_guard(false).unwrap();
 
     let log = core.read_audit_log(None).unwrap();
-    assert_eq!(log.records.len(), 6);
+    // The six operation boundaries are retained. Each write now also has a
+    // durable intent and an observed result (install 6, config 1, toggle 2).
+    assert_eq!(log.records.len(), 6 + 2 * (6 + 1 + 2));
+    assert_eq!(
+        log.records
+            .iter()
+            .filter(|r| r.outcome != AuditOutcome::Started || r.details == "operation started")
+            .count(),
+        6
+    );
+    assert_eq!(
+        log.records
+            .iter()
+            .filter(|r| r.details.starts_with("pending:"))
+            .count(),
+        9
+    );
+    assert_eq!(
+        log.records
+            .iter()
+            .filter(|r| r.details == "step recorded" && !r.changes.is_empty())
+            .count(),
+        9
+    );
+    let last_three = log.records[log.records.len() - 3..].to_vec();
     assert_eq!(log.records[0].outcome, AuditOutcome::Started);
     let mut log = log;
     log.records
@@ -497,7 +533,9 @@ fn audit_log_records_install_write_config_and_survives_torn_trailing_line() {
     // Limit returns the most recent N records in chronological order
     let limited = core.read_audit_log(Some(3)).unwrap();
     assert_eq!(limited.records.len(), 3);
-    assert_eq!(limited.records[0].action, "write_config");
+    assert_eq!(limited.records, last_three);
+    let crossing = core.read_audit_log(Some(7)).unwrap();
+    assert_eq!(crossing.records[0].action, "write_config");
     assert_eq!(limited.records[2].action, "set_boot_guard");
 }
 
@@ -1693,6 +1731,16 @@ fn interrupted_rollback_is_detected_after_restart_and_resumes_only_with_confirma
     let stopped = std::panic::catch_unwind(|| core.rollback_snapshot(&snapshot.snapshot_id, true));
     assert!(stopped.is_err());
 
+    let log = core.read_audit_log(Some(1)).unwrap();
+    let partial = &log.records[0];
+    assert_eq!(partial.outcome, AuditOutcome::Started);
+    assert!(
+        partial
+            .changes
+            .iter()
+            .any(|c| c.contains(DECKBOOT_EFI_FILENAME) && c.contains(&sha256_hex(&v1)))
+    );
+    assert!(partial.details.contains(DECKBOOT_CONFIG_FILENAME));
     let restarted = HelperCore::new(TestPlatform::new(tmp.path()));
     *restarted.platform().esp().files.lock().unwrap() = p.esp().files.lock().unwrap().clone();
     *restarted.platform().firmware().vars.lock().unwrap() =
@@ -2133,7 +2181,7 @@ fn audit_survives_a_power_loss_in_the_middle_of_a_multibyte_log_record() {
     assert_eq!(report.skipped_corrupt_lines, 1);
     assert_eq!(report.records.len(), 1);
     assert_eq!(report.records[0].action, "set_boot_guard");
-    assert_eq!(report.total_valid_records, 4);
+    assert_eq!(report.total_valid_records, 4 + 2 * (6 + 2));
     assert!(core.read_audit_log(Some(0)).unwrap().records.is_empty());
 }
 
@@ -2307,5 +2355,59 @@ fn rollback_does_not_promote_recycled_native_slots_or_fill_dangling_references()
         fw.read_var(EFI_GLOBAL_VARIABLE_GUID_STR, &format_boot_var_name(own))
             .unwrap()
             .is_none()
+    );
+}
+
+#[test]
+fn audit_reports_actual_esp_content_when_directory_sync_fails_after_rename() {
+    let temp = TempDir::new().unwrap();
+    let (core, _) = setup_healthy_installed_platform(temp.path());
+    let p = core.platform();
+    let next = minimal_valid_uefi_pe(b"EFI-after-rename");
+    p.probe
+        .source_efis
+        .lock()
+        .unwrap()
+        .insert("/tmp/new.efi".into(), next.clone());
+    *p.esp.fail_after_replace.lock().unwrap() = Some(DECKBOOT_EFI_FILENAME.into());
+    assert!(
+        core.install(InstallRequest {
+            efi_source_path: "/tmp/new.efi".into(),
+            enable_boot_guard: true,
+            initial_config_toml: None
+        })
+        .is_err()
+    );
+    let bytes = p
+        .esp
+        .read_deckboot_file(&valid_host_esp(), DECKBOOT_EFI_FILENAME)
+        .unwrap()
+        .unwrap();
+    assert_eq!(bytes, next);
+    let record = core.read_audit_log(Some(1)).unwrap().records.pop().unwrap();
+    assert_eq!(record.outcome, AuditOutcome::Failed);
+    assert!(
+        record
+            .changes
+            .iter()
+            .any(|c| c.contains(DECKBOOT_EFI_FILENAME) && c.contains(&sha256_hex(&bytes)))
+    );
+    assert!(record.details.contains("directory sync"));
+}
+
+#[test]
+fn guard_does_not_delete_a_temporary_slot_still_referenced_by_order() {
+    let temp = TempDir::new().unwrap();
+    let (core, _) = setup_healthy_installed_platform(temp.path());
+    let fw = core.platform().firmware();
+    fw.set_boot_entry(0x80, &EfiLoadOption::new_ephemeral(vec![0x7F, 0xFF, 4, 0]));
+    fw.set_boot_order(&[0x80, 0, 1]);
+    fw.fail_next_order_write
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(core.run_boot_guard(false).is_err());
+    assert!(
+        fw.read_var(EFI_GLOBAL_VARIABLE_GUID_STR, "Boot0080")
+            .unwrap()
+            .is_some()
     );
 }

@@ -310,28 +310,24 @@ impl<P: HelperPlatform> HelperCore<P> {
             let write_config = existing_config.as_deref() != Some(config.as_bytes());
 
             let efi_sha256 = sha256_hex(&efi_bytes);
-            let installed_efi_path = self.platform.esp().atomic_write_deckboot_file(
+            let installed_efi_path = audit.write_esp(
+                self.platform.esp(),
                 &esp,
                 DECKBOOT_EFI_FILENAME,
                 &efi_bytes,
                 &efi_sha256,
             )?;
 
-            audit.changes.push(format!(
-                "esp:write:{installed_efi_path}:sha256={efi_sha256}"
-            ));
             if write_config {
                 let cfg_bytes = config.as_bytes();
                 let cfg_sha = sha256_hex(cfg_bytes);
-                self.platform.esp().atomic_write_deckboot_file(
+                audit.write_esp(
+                    self.platform.esp(),
                     &esp,
                     DECKBOOT_CONFIG_FILENAME,
                     cfg_bytes,
                     &cfg_sha,
                 )?;
-                audit.changes.push(format!(
-                    "esp:write:{DECKBOOT_CONFIG_FILENAME}:sha256={cfg_sha}"
-                ));
             }
 
             let part_uuid =
@@ -363,13 +359,14 @@ impl<P: HelperPlatform> HelperCore<P> {
             };
 
             let boot_var_name = format_boot_var_name(deckboot_boot_num);
+            audit.intent(format!("nvram:write:{boot_var_name}"))?;
             self.platform.firmware().write_var(
                 EFI_GLOBAL_VARIABLE_GUID_STR,
                 &boot_var_name,
                 EFI_VARIABLE_NV_BS_RT,
                 &encoded_opt,
             )?;
-            audit.changes.push(format!("nvram:write:{boot_var_name}"));
+            audit.record(format!("nvram:write:{boot_var_name}"))?;
 
             let current_order = read_boot_order(self.platform.firmware())?;
             let mut new_order = Vec::with_capacity(current_order.len() + 1);
@@ -384,6 +381,7 @@ impl<P: HelperPlatform> HelperCore<P> {
                     new_order.push(num);
                 }
             }
+            audit.intent("nvram:write:BootOrder")?;
             self.platform.firmware().write_var(
                 EFI_GLOBAL_VARIABLE_GUID_STR,
                 "BootOrder",
@@ -391,20 +389,20 @@ impl<P: HelperPlatform> HelperCore<P> {
                 &encode_boot_order(&new_order),
             )?;
 
-            audit
-                .changes
-                .push(format!("nvram:write:BootOrder={new_order:?}"));
+            audit.record(format!("nvram:write:BootOrder={new_order:?}"))?;
+            audit.intent("service:deploy")?;
             let deployed = self
                 .platform
                 .service()
                 .deploy_helper_and_units(request.enable_boot_guard)?;
 
-            audit.changes.push(format!(
+            audit.record(format!(
                 "service:deploy:boot_guard={}",
                 deployed.boot_guard_enabled
-            ));
+            ))?;
+            audit.intent("state:write:install_state.json")?;
             self.save_expected_efi_hash(&efi_sha256)?;
-            audit.changes.push("state:write:install_state.json".into());
+            audit.record("state:write:install_state.json".into())?;
             audit.details = format!("Installed DeckBoot onto Host ESP {}", esp.mount_path);
             Ok(InstallReport {
                 host_esp_path: esp.mount_path,
@@ -469,6 +467,7 @@ impl<P: HelperPlatform> HelperCore<P> {
         }
 
         // CRITICAL INVARIANT: Persist restored BootOrder BEFORE deleting anything!
+        audit.intent("nvram:write:BootOrder")?;
         self.platform.firmware().write_var(
             EFI_GLOBAL_VARIABLE_GUID_STR,
             "BootOrder",
@@ -476,7 +475,7 @@ impl<P: HelperPlatform> HelperCore<P> {
             &encode_boot_order(&restored_order),
         )?;
 
-        audit.changes.push(format!("nvram:write:BootOrder={restored_order:?}"));
+        audit.record(format!("nvram:write:BootOrder={restored_order:?}"))?;
         let actual = read_boot_order(fw)?;
         let current_entries = enumerate_boot_entries(fw,Some(&esp))?;
         if actual != restored_order || !verified_native_slots(self.platform.esp(),&esp,&current_entries)
@@ -489,21 +488,26 @@ impl<P: HelperPlatform> HelperCore<P> {
             }
         }
         if crate::diagnostics::read_boot_next(fw)?.is_some_and(|n| deckboot_nums.contains(&n)||ephemeral_nums.contains(&n)) {
+            audit.intent("nvram:delete:BootNext")?;
             fw.delete_var(EFI_GLOBAL_VARIABLE_GUID_STR,"BootNext")?;
-            audit.changes.push("nvram:delete:BootNext".into());
+            audit.record("nvram:delete:BootNext".into())?;
             if fw.read_var(EFI_GLOBAL_VARIABLE_GUID_STR,"BootNext")?.is_some() {
                 return Err(HelperError::FirmwareIo {detail:"failed to verify BootNext removal".into()});
             }
         }
         for &num in deckboot_nums.iter().chain(&ephemeral_nums) {
+            audit.intent(format!("nvram:delete:Boot{num:04X}"))?;
             fw.delete_var(EFI_GLOBAL_VARIABLE_GUID_STR, &format_boot_var_name(num))?;
-            audit.changes.push(format!("nvram:delete:Boot{num:04X}"));
+            audit.record(format!("nvram:delete:Boot{num:04X}"))?;
         }
 
+        audit.intent("esp:remove:EFI/deckboot")?;
         let removed_esp_dir = self.platform.esp().remove_deckboot_dir(&esp)?;
-        if removed_esp_dir { audit.changes.push("esp:remove:EFI/deckboot".into()); }
+        if removed_esp_dir { audit.record("esp:remove:EFI/deckboot".into())?; }
+        audit.intent("state:remove:install_state.json")?;
         self.clear_expected_efi_hash()?;
-        audit.changes.push("state:remove:install_state.json".into());
+        audit.record("state:remove:install_state.json".into())?;
+        audit.intent("service:remove")?;
         let removed_svc = self
             .platform
             .service()
@@ -518,7 +522,7 @@ impl<P: HelperPlatform> HelperCore<P> {
             removed_helper_dir: removed_svc.removed_helper_dir,
             snapshots_preserved: removed_svc.snapshots_preserved,
         };
-        audit.changes.push(format!("service:remove:{:?}:keep_snapshots={}", report.removed_units, report.snapshots_preserved));
+        audit.record(format!("service:remove:{:?}:keep_snapshots={}", report.removed_units, report.snapshots_preserved))?;
         Ok(report)
         })
     }
@@ -550,31 +554,30 @@ impl<P: HelperPlatform> HelperCore<P> {
             };
             let prepared = enabled.then(prepare).transpose()?;
             let was_enabled = enabled && service.is_boot_guard_enabled()?;
+            audit.intent(format!("service:guard:enabled={enabled}"))?;
             let mut report = service.set_boot_guard_enabled(enabled)?;
             if report.enabled != enabled || service.is_boot_guard_enabled()? != enabled {
                 return Err(HelperError::ServiceIo {
                     detail: format!("Boot Guard did not reach enabled={enabled}"),
                 });
             }
-            audit.changes.push(format!(
+            audit.record(format!(
                 "service:{}:enabled={}",
                 report.unit_name, report.enabled
-            ));
+            ))?;
             let sync = prepared
                 .map(Ok)
                 .unwrap_or_else(prepare)
                 .and_then(|(esp, updated)| {
                     if let Some(text) = updated {
                         let hash = sha256_hex(text.as_bytes());
-                        self.platform.esp().atomic_write_deckboot_file(
+                        audit.write_esp(
+                            self.platform.esp(),
                             &esp,
                             DECKBOOT_CONFIG_FILENAME,
                             text.as_bytes(),
                             &hash,
                         )?;
-                        audit.changes.push(format!(
-                            "esp:write:{DECKBOOT_CONFIG_FILENAME}:sha256={hash}"
-                        ));
                     }
                     Ok(())
                 });
@@ -588,8 +591,9 @@ impl<P: HelperPlatform> HelperCore<P> {
                 }
                 Err(err) => {
                     if !was_enabled {
+                        audit.intent("service:revert:enabled=false")?;
                         service.set_boot_guard_enabled(false)?;
-                        audit.changes.push("service:reverted:enabled=false".into());
+                        audit.record("service:reverted:enabled=false".into())?;
                     }
                     return Err(err);
                 }
@@ -613,16 +617,14 @@ impl<P: HelperPlatform> HelperCore<P> {
             )?;
             let bytes = config.as_bytes();
             let sha256 = sha256_hex(bytes);
-            let config_path = self.platform.esp().atomic_write_deckboot_file(
+            let config_path = audit.write_esp(
+                self.platform.esp(),
                 &esp,
                 DECKBOOT_CONFIG_FILENAME,
                 bytes,
                 &sha256,
             )?;
 
-            audit
-                .changes
-                .push(format!("esp:write:{config_path}:sha256={sha256}"));
             Ok(WriteConfigReport {
                 config_path,
                 bytes_written: bytes.len() as u64,

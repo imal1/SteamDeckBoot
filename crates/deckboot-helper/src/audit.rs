@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::{HelperCore, sha256_hex};
 use crate::fs_esp::sync_directory;
 use crate::model::HelperError;
-use crate::traits::{HelperPlatform, ServiceBackend};
+use crate::traits::{EspBackend, HelperPlatform, ServiceBackend};
 
 /// Audit log filename inside `<state_dir>`.
 pub const AUDIT_LOG_FILENAME: &str = "audit.jsonl";
@@ -440,7 +440,65 @@ fn install_state_path(state_dir: &Path) -> PathBuf {
 pub(crate) struct AuditOperation {
     pub outcome: AuditOutcome,
     pub details: String,
-    pub changes: Vec<String>,
+    changes: Vec<String>,
+    journal: Option<(PathBuf, String)>,
+}
+
+impl AuditOperation {
+    // Each fsynced checkpoint identifies the write about to occur and the
+    // already-observed changes. An interrupted request never claims success.
+    pub fn intent(&self, step: impl AsRef<str>) -> Result<(), HelperError> {
+        if let Some((dir, action)) = &self.journal {
+            append_audit_record(
+                dir,
+                action,
+                AuditOutcome::Started,
+                format!("pending: {}", step.as_ref()),
+                self.changes.clone(),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn record(&mut self, change: String) -> Result<(), HelperError> {
+        self.changes.push(change);
+        if let Some((dir, action)) = &self.journal {
+            append_audit_record(
+                dir,
+                action,
+                AuditOutcome::Started,
+                "step recorded",
+                self.changes.clone(),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn write_esp(
+        &mut self,
+        files: &impl EspBackend,
+        esp: &crate::HostEspCandidate,
+        name: &str,
+        data: &[u8],
+        hash: &str,
+    ) -> Result<String, HelperError> {
+        self.intent(format!("esp:write:{name}:sha256={hash}"))?;
+        let result = files.atomic_write_deckboot_file(esp, name, data, hash);
+        match &result {
+            Ok(path) => self.record(format!("esp:write:{path}:sha256={hash}"))?,
+            Err(_) => {
+                // rename can have succeeded before the directory sync failed.
+                // Report only what read-back proves, without asserting durability.
+                let observed = match files.read_deckboot_file(esp, name) {
+                    Ok(Some(bytes)) => format!("sha256={}", sha256_hex(&bytes)),
+                    Ok(None) => "absent".into(),
+                    Err(err) => format!("unknown:{err}"),
+                };
+                self.record(format!("esp:observed-after-error:{name}:{observed}"))?;
+            }
+        }
+        result
+    }
 }
 
 impl<P: HelperPlatform> HelperCore<P> {
@@ -455,6 +513,7 @@ impl<P: HelperPlatform> HelperCore<P> {
             outcome: AuditOutcome::Success,
             details: format!("{action} completed"),
             changes: Vec::new(),
+            journal: None,
         };
         let Some(dir) = self.platform().service().audit_dir() else {
             if P::GUARD_LOADER_PATH.is_some() {
@@ -486,6 +545,7 @@ impl<P: HelperPlatform> HelperCore<P> {
             "operation started",
             Vec::new(),
         )?;
+        audit.journal = Some((dir.clone(), action.into()));
         let result = perform(&mut audit);
         if let Err(err) = &result {
             audit.outcome = match err {

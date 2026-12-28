@@ -373,6 +373,7 @@ pub(crate) fn create_boot_snapshot<P: HelperPlatform>(
 
         sync_directory(&staging_dir)?;
 
+        audit.intent(format!("snapshot:create:{snapshot_id}"))?;
         fs::rename(&staging_dir, &final_dir).map_err(|e| HelperError::StorageIo {
             detail: format!(
                 "atomic publish {} -> {} failed: {e}",
@@ -380,6 +381,7 @@ pub(crate) fn create_boot_snapshot<P: HelperPlatform>(
                 final_dir.display()
             ),
         })?;
+        audit.record(format!("snapshot:create:{snapshot_id}"))?;
         sync_directory(&snapshots_dir)?;
         Ok(())
     })();
@@ -389,7 +391,6 @@ pub(crate) fn create_boot_snapshot<P: HelperPlatform>(
         return Err(err);
     }
 
-    audit.changes.push(format!("snapshot:create:{snapshot_id}"));
     audit.details = format!("Created {snapshot_id}, prev.efi SHA-256 {prev_efi_sha256}");
     Ok(SnapshotSummary {
         snapshot_id,
@@ -569,7 +570,6 @@ pub(crate) fn rollback_boot_snapshot<P: HelperPlatform>(
             detail: "snapshot belongs to a different Host ESP".to_string(),
         });
     }
-    let audit_changes = &mut audit.changes;
 
     // --- Safe NVRAM restore: DeckBoot BootXXXX entry + BootOrder ---
     let fw = core.platform().firmware();
@@ -703,21 +703,22 @@ pub(crate) fn rollback_boot_snapshot<P: HelperPlatform>(
             detail: "confirm the original interrupted rollback first".into(),
         });
     }
+    audit.intent(format!("snapshot:pending:{snapshot_id}"))?;
     write_atomic_verified(
         &snapshots_dir.join(PENDING_ROLLBACK),
         snapshot_id.as_bytes(),
     )?;
-    audit_changes.push(format!("snapshot:pending:{snapshot_id}"));
+    audit.record(format!("snapshot:pending:{snapshot_id}"))?;
     // The firmware must see the durable marker before either file can be replaced.
     // A confirmed retry keeps the original marker in place throughout recovery.
     if files.read_deckboot_file(&esp, ROLLBACK_MARKER)?.is_none() {
-        files.atomic_write_deckboot_file(
+        audit.write_esp(
+            files,
             &esp,
             ROLLBACK_MARKER,
             snapshot_id.as_bytes(),
             &sha256_hex(snapshot_id.as_bytes()),
         )?;
-        audit_changes.push(format!("esp:write:{ROLLBACK_MARKER}:{snapshot_id}"));
     }
     if files.read_deckboot_file(&esp, ROLLBACK_MARKER)?.as_deref() != Some(snapshot_id.as_bytes()) {
         return Err(HelperError::StorageIo {
@@ -728,43 +729,41 @@ pub(crate) fn rollback_boot_snapshot<P: HelperPlatform>(
     // Capture all preimages and finish validation before the first replacement. Re-read on
     // error because a backend may fail its final fsync after the file was renamed.
     let apply = (|| -> Result<String, HelperError> {
-        let restored_efi_path = files.atomic_write_deckboot_file(
+        let restored_efi_path = audit.write_esp(
+            files,
             &esp,
             DECKBOOT_EFI_FILENAME,
             &verified.prev_efi_bytes,
             &manifest.prev_efi_sha256,
         )?;
-        audit_changes.push(format!(
-            "esp:restore:{restored_efi_path}:sha256={}",
-            manifest.prev_efi_sha256
-        ));
         if let (Some(data), Some(hash)) = (&verified.config_bytes, &restored_config_sha256) {
-            let path =
-                files.atomic_write_deckboot_file(&esp, DECKBOOT_CONFIG_FILENAME, data, hash)?;
-            audit_changes.push(format!("esp:restore:{path}:sha256={hash}"));
+            audit.write_esp(files, &esp, DECKBOOT_CONFIG_FILENAME, data, hash)?;
         } else if old_config.is_some() {
+            audit.intent("esp:remove:deckboot.toml")?;
             files.remove_deckboot_file(&esp, DECKBOOT_CONFIG_FILENAME)?;
-            audit_changes.push(format!("esp:remove:{DECKBOOT_CONFIG_FILENAME}"));
+            audit.record(format!("esp:remove:{DECKBOOT_CONFIG_FILENAME}"))?;
         }
         if fw.read_var(EFI_GLOBAL_VARIABLE_GUID_STR, &db_var_name)? != old_entry {
             return Err(HelperError::FirmwareIo {
                 detail: format!("{db_var_name} changed during rollback"),
             });
         }
+        audit.intent(format!("nvram:write:{db_var_name}"))?;
         fw.write_var(
             EFI_GLOBAL_VARIABLE_GUID_STR,
             &db_var_name,
             EFI_VARIABLE_NV_BS_RT,
             &encoded_deckboot_opt,
         )?;
-        audit_changes.push(format!("nvram:restore:{db_var_name}"));
+        audit.record(format!("nvram:restore:{db_var_name}"))?;
+        audit.intent("nvram:write:BootOrder")?;
         fw.write_var(
             EFI_GLOBAL_VARIABLE_GUID_STR,
             "BootOrder",
             EFI_VARIABLE_NV_BS_RT,
             &encode_boot_order(&new_order),
         )?;
-        audit_changes.push(format!("nvram:restore:BootOrder={new_order:?}"));
+        audit.record(format!("nvram:restore:BootOrder={new_order:?}"))?;
         if files
             .read_deckboot_file(&esp, DECKBOOT_EFI_FILENAME)?
             .as_deref()
@@ -779,7 +778,12 @@ pub(crate) fn rollback_boot_snapshot<P: HelperPlatform>(
                 detail: "could not verify rollback files and firmware".into(),
             });
         }
+        audit.intent("state:write:install_state.json")?;
         core.save_expected_efi_hash(&manifest.prev_efi_sha256)?;
+        audit.record(format!(
+            "state:write:install_state.json:sha256={}",
+            manifest.prev_efi_sha256
+        ))?;
         Ok(restored_efi_path)
     })();
     let restored_efi_path = match apply {
@@ -823,6 +827,8 @@ pub(crate) fn rollback_boot_snapshot<P: HelperPlatform>(
                     None => core.clear_expected_efi_hash(),
                 }
             };
+            // Preserve the ability to compensate even if the audit disk itself failed.
+            let _ = audit.intent("rollback:compensate");
             let failures: Vec<String> = [
                 restore_var("BootOrder", &old_order, &encode_boot_order(&new_order)),
                 restore_var(&db_var_name, &old_entry, &encoded_deckboot_opt),
@@ -840,7 +846,7 @@ pub(crate) fn rollback_boot_snapshot<P: HelperPlatform>(
                     clear_pending_rollback(&snapshots_dir)?;
                     files.remove_deckboot_file(&esp, ROLLBACK_MARKER)?;
                 }
-                audit_changes.push("rollback:reverted".into());
+                audit.record("rollback:reverted".into())?;
                 err
             } else {
                 HelperError::StorageIo {
@@ -854,9 +860,10 @@ pub(crate) fn rollback_boot_snapshot<P: HelperPlatform>(
         }
     };
 
+    audit.intent("rollback:commit:clear-pending")?;
     clear_pending_rollback(&snapshots_dir)?;
     files.remove_deckboot_file(&esp, ROLLBACK_MARKER)?;
-    audit_changes.push(format!("esp:remove:{ROLLBACK_MARKER}"));
+    audit.record(format!("esp:remove:{ROLLBACK_MARKER}"))?;
 
     audit.details = format!("Restored {snapshot_id}");
     Ok(RollbackSnapshotReport {
