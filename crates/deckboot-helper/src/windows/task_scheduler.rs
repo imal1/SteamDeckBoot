@@ -2,7 +2,7 @@
 //! and `%ProgramData%\DeckBoot\` deployment (zero external task utilities or shells).
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, RPC_E_CHANGED_MODE, VARIANT_BOOL,
@@ -157,6 +157,24 @@ impl ServiceBackend for WindowsTaskSchedulerBackend {
             removed_helper_dir,
             snapshots_preserved,
         })
+    }
+
+    fn state_dir(&self) -> Option<PathBuf> {
+        self.install_paths()
+            .ok()
+            .map(|paths| PathBuf::from(paths.state_dir))
+    }
+
+    fn audit_dir(&self) -> Option<PathBuf> {
+        self.install_paths()
+            .ok()
+            .map(|paths| PathBuf::from(paths.base_dir).with_file_name("DeckBootAudit"))
+    }
+
+    fn snapshots_dir(&self) -> Option<PathBuf> {
+        self.install_paths()
+            .ok()
+            .map(|paths| PathBuf::from(paths.snapshots_dir))
     }
 }
 

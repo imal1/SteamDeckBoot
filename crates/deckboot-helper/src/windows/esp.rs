@@ -25,8 +25,8 @@ use crate::model::{HelperError, HostEspCandidate, MAX_EFI_BYTES};
 use crate::traits::HostProbe;
 use crate::windows::privilege::OwnedHandle;
 use crate::windows_logic::{
-    DEFAULT_SECTOR_BYTES, RawWindowsVolumeInfo, select_windows_esp_candidates, to_wide_nul,
-    volume_device_open_path,
+    DEFAULT_SECTOR_BYTES, RawWindowsVolumeInfo, to_wide_nul, volume_device_open_path,
+    windows_probe_candidates,
 };
 
 /// Standard GPT EFI System Partition (ESP) Type GUID (`c12a7328-f81f-11d2-ba4b-00a0c93ec93b`).
@@ -62,7 +62,7 @@ impl WindowsEspProbe {
 impl HostProbe for WindowsEspProbe {
     fn probe_esp_candidates(&self) -> Result<Vec<HostEspCandidate>, HelperError> {
         let raw_volumes = enumerate_windows_volumes()?;
-        Ok(select_windows_esp_candidates(&raw_volumes))
+        Ok(windows_probe_candidates(&raw_volumes))
     }
 
     fn read_source_efi(&self, source_path: &str) -> Result<Vec<u8>, HelperError> {

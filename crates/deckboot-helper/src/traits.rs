@@ -1,8 +1,14 @@
+use std::path::PathBuf;
+
+use crate::audit::AuditLogReport;
+use crate::boot_guard::{BootGuardRunReport, RepairSteamOsReport};
+use crate::diagnostics::DiagnosticsReport;
 use crate::model::{
     BootGuardReport, DeployedServiceInfo, EfiVarRecord, HelperError, HelperStatus,
     HostEspCandidate, InstallReport, InstallRequest, PreflightReport, RemovedServiceInfo,
     UninstallReport, UninstallRequest, WriteConfigReport,
 };
+use crate::snapshots::{RollbackSnapshotReport, SnapshotListReport, SnapshotSummary};
 
 /// Platform-agnostic UEFI NVRAM variable backend (`efivarfs` on SteamOS `#9`,
 /// `Get/SetFirmwareEnvironmentVariableExW` on Windows `#10`, in-memory mock in tests).
@@ -48,6 +54,17 @@ pub trait EspBackend {
         expected_sha256: &str,
     ) -> Result<String, HelperError>;
 
+    /// Removes a single managed file when restoring its previous absence.
+    fn remove_deckboot_file(
+        &self,
+        _esp: &HostEspCandidate,
+        _name: &str,
+    ) -> Result<(), HelperError> {
+        Err(HelperError::StorageIo {
+            detail: "backend does not support restoring an absent file".into(),
+        })
+    }
+
     /// Removes ONLY `<esp>/EFI/deckboot/` and its contents. Returns `true` if it existed.
     fn remove_deckboot_dir(&self, esp: &HostEspCandidate) -> Result<bool, HelperError>;
 
@@ -57,6 +74,16 @@ pub trait EspBackend {
         esp: &HostEspCandidate,
         rel_path: &str,
     ) -> Result<bool, HelperError>;
+
+    /// Strictly read-only bounded file read on an ESP partition (e.g. verifying
+    /// `\EFI\steamos\steamcl.efi` PE32+ integrity without ever writing outside `EFI/deckboot/`).
+    fn read_esp_file_readonly(
+        &self,
+        _esp: &HostEspCandidate,
+        _rel_path: &str,
+    ) -> Result<Option<Vec<u8>>, HelperError> {
+        Ok(None)
+    }
 }
 
 /// Platform-agnostic OS service & Boot Guard lifecycle backend (systemd on SteamOS `#9`,
@@ -80,6 +107,23 @@ pub trait ServiceBackend {
         &self,
         keep_snapshots: bool,
     ) -> Result<RemovedServiceInfo, HelperError>;
+
+    /// Persistent helper state directory for audit logs and expected-hash metadata
+    /// (`/opt/deckboot/state` on SteamOS, `%ProgramData%\DeckBoot\state` on Windows).
+    fn state_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// Persistent audit directory. Production logs outlive removal of the installed helper.
+    fn audit_dir(&self) -> Option<PathBuf> {
+        self.state_dir()
+    }
+
+    /// Persistent Boot Snapshot storage directory
+    /// (`/opt/deckboot/snapshots` on SteamOS, `%ProgramData%\DeckBoot\snapshots` on Windows).
+    fn snapshots_dir(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// Platform-agnostic host environment probe (block/mount discovery + reading staged `.efi`).
@@ -94,6 +138,9 @@ pub trait HostProbe {
 /// Composite platform trait powering [`crate::HelperCore`] across SteamOS (`#9`),
 /// Windows (`#10`), and Boot Guard / Diagnostics / Snapshots (`#11`).
 pub trait HelperPlatform {
+    /// Canonical stage-1 loader for this OS. Platforms without a guard cannot confirm a boot.
+    const GUARD_LOADER_PATH: Option<&'static str> = None;
+
     type Firmware: FirmwareBackend;
     type Esp: EspBackend;
     type Service: ServiceBackend;
@@ -116,4 +163,15 @@ pub trait HelperDispatch: Send + Sync {
     fn uninstall(&self, request: UninstallRequest) -> Result<UninstallReport, HelperError>;
     fn set_boot_guard(&self, enabled: bool) -> Result<BootGuardReport, HelperError>;
     fn write_config(&self, toml_content: &str) -> Result<WriteConfigReport, HelperError>;
+    fn read_audit_log(&self, limit: Option<u32>) -> Result<AuditLogReport, HelperError>;
+    fn run_diagnostics(&self) -> Result<DiagnosticsReport, HelperError>;
+    fn run_boot_guard(&self, force: bool) -> Result<BootGuardRunReport, HelperError>;
+    fn repair_steamos_entry(&self, confirmed: bool) -> Result<RepairSteamOsReport, HelperError>;
+    fn create_snapshot(&self, reason: Option<String>) -> Result<SnapshotSummary, HelperError>;
+    fn list_snapshots(&self) -> Result<SnapshotListReport, HelperError>;
+    fn rollback_snapshot(
+        &self,
+        snapshot_id: &str,
+        confirmed: bool,
+    ) -> Result<RollbackSnapshotReport, HelperError>;
 }

@@ -25,7 +25,15 @@ fn run_cli() -> Result<(), String> {
     }
 
     let subcommand = args[0].as_str();
-    let rest = &args[1..];
+    let (snapshot_action, rest) = if subcommand == "snapshot" {
+        let action = args
+            .get(1)
+            .map(String::as_str)
+            .ok_or_else(|| "snapshot requires an action: create, list, or rollback".to_string())?;
+        (Some(action), &args[2..])
+    } else {
+        (None, &args[1..])
+    };
 
     let mut socket_path: Option<PathBuf> = None;
     let mut sandbox_root: Option<PathBuf> = None;
@@ -34,6 +42,11 @@ fn run_cli() -> Result<(), String> {
     let mut efi_source: Option<String> = None;
     let mut enable_boot_guard = false;
     let mut keep_snapshots = false;
+    let mut force_flag = false;
+    let mut confirm_flag = false;
+    let mut reason: Option<String> = None;
+    let mut snapshot_id: Option<String> = None;
+    let mut limit: Option<u32> = None;
 
     let mut i = 0;
     while i < rest.len() {
@@ -81,6 +94,32 @@ fn run_cli() -> Result<(), String> {
             }
             "--enable-boot-guard" => enable_boot_guard = true,
             "--keep-snapshots" => keep_snapshots = true,
+            "--force" => force_flag = true,
+            "--confirm" => confirm_flag = true,
+            "--reason" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "--reason requires a description".to_string())?;
+                reason = Some(val.clone());
+            }
+            "--id" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "--id requires a snapshot_id".to_string())?;
+                snapshot_id = Some(val.clone());
+            }
+            "--limit" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "--limit requires a number".to_string())?;
+                let parsed = val
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --limit value: {val}"))?;
+                limit = Some(parsed);
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
@@ -177,11 +216,69 @@ fn run_cli() -> Result<(), String> {
             Ok(())
         }
         "boot-guard" => {
-            // Read-only status probe hook; full silent self-heal engine is delivered in #11.
-            let status = core.status().map_err(|e| e.to_string())?;
+            let report = core.run_boot_guard(force_flag).map_err(|e| e.to_string())?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "diagnose" => {
+            let report = core.run_diagnostics().map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "repair-steamos" => {
+            let report = core
+                .repair_steamos_entry(confirm_flag)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "snapshot" => match snapshot_action.unwrap_or_default() {
+            "create" => {
+                let report = core.create_snapshot(reason).map_err(|e| e.to_string())?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+                Ok(())
+            }
+            "list" => {
+                let report = core.list_snapshots().map_err(|e| e.to_string())?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+                Ok(())
+            }
+            "rollback" => {
+                let id = snapshot_id
+                    .ok_or_else(|| "snapshot rollback requires --id <snapshot_id>".to_string())?;
+                let report = core
+                    .rollback_snapshot(&id, confirm_flag)
+                    .map_err(|e| e.to_string())?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+                Ok(())
+            }
+            other => Err(format!(
+                "unknown snapshot action '{other}' (expected create, list, or rollback)"
+            )),
+        },
+        "audit-log" => {
+            let report = core.read_audit_log(limit).map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
             );
             Ok(())
         }
@@ -199,7 +296,11 @@ deckboot-helper preflight [--sandbox-root <dir>]\n  \
 deckboot-helper status [--sandbox-root <dir>]\n  \
 deckboot-helper install --efi <path> [--enable-boot-guard] [--sandbox-root <dir>]\n  \
 deckboot-helper uninstall [--keep-snapshots] [--sandbox-root <dir>]\n  \
-deckboot-helper boot-guard [--sandbox-root <dir>]",
+deckboot-helper boot-guard [--force] [--sandbox-root <dir>]\n  \
+deckboot-helper diagnose [--sandbox-root <dir>]\n  \
+deckboot-helper repair-steamos --confirm [--sandbox-root <dir>]\n  \
+deckboot-helper snapshot (create [--reason <text>] | list | rollback --id <id> --confirm) [--sandbox-root <dir>]\n  \
+deckboot-helper audit-log [--limit <n>] [--sandbox-root <dir>]",
         deckboot_helper::banner()
     );
 }
@@ -318,12 +419,60 @@ fn run_cli() -> Result<(), String> {
                         serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
                     );
                 }
-                WindowsCliCommand::BootGuard => {
-                    // Read-only status probe hook; full silent self-heal engine is delivered in #11.
-                    let status = core.status().map_err(|e| e.to_string())?;
+                WindowsCliCommand::BootGuard { force } => {
+                    let report = core.run_boot_guard(force).map_err(|e| e.to_string())?;
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
+                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                    );
+                }
+                WindowsCliCommand::Diagnose => {
+                    let report = core.run_diagnostics().map_err(|e| e.to_string())?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                    );
+                }
+                WindowsCliCommand::RepairSteamOs { confirmed } => {
+                    let report = core
+                        .repair_steamos_entry(confirmed)
+                        .map_err(|e| e.to_string())?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                    );
+                }
+                WindowsCliCommand::SnapshotCreate { reason } => {
+                    let report = core.create_snapshot(reason).map_err(|e| e.to_string())?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                    );
+                }
+                WindowsCliCommand::SnapshotList => {
+                    let report = core.list_snapshots().map_err(|e| e.to_string())?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                    );
+                }
+                WindowsCliCommand::SnapshotRollback {
+                    snapshot_id,
+                    confirmed,
+                } => {
+                    let report = core
+                        .rollback_snapshot(&snapshot_id, confirmed)
+                        .map_err(|e| e.to_string())?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                    );
+                }
+                WindowsCliCommand::ReadAuditLog { limit } => {
+                    let report = core.read_audit_log(limit).map_err(|e| e.to_string())?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
                     );
                 }
             }
@@ -343,7 +492,11 @@ deckboot-helper install --efi <path> [--enable-boot-guard] [--config <path>] [--
 deckboot-helper uninstall [--keep-snapshots] [--elevate]\n  \
 deckboot-helper set-boot-guard (--enable | --disable) [--elevate]\n  \
 deckboot-helper write-config --config <path> [--elevate]\n  \
-deckboot-helper boot-guard",
+deckboot-helper boot-guard [--force] [--elevate]\n  \
+deckboot-helper diagnose [--elevate]\n  \
+deckboot-helper repair-steamos --confirm [--elevate]\n  \
+deckboot-helper snapshot (create [--reason <text>] | list | rollback --id <id> --confirm) [--elevate]\n  \
+deckboot-helper audit-log [--limit <n>] [--elevate]",
         deckboot_helper::banner()
     );
 }

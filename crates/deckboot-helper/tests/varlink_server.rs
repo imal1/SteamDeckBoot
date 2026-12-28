@@ -198,7 +198,7 @@ fn varlink_server_introspection_and_lifecycle_round_trip_with_varlinkctl() {
 
     // 5. WriteConfig
     let cfg_args = serde_json::json!({
-        "toml_content": "version = 1\ntimeout_secs = 7\n"
+        "toml_content": "schema_version = 1\ntimeout_secs = 7\n"
     })
     .to_string();
     let write_cfg = run_varlinkctl(&[
@@ -388,4 +388,234 @@ fn systemd_socket_activation_adopts_unix_stream_fd_and_idle_timeout_exits() {
         "idle shutdown took too long: {:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn varlink_server_diagnostics_boot_guard_repair_snapshots_and_audit_via_varlinkctl() {
+    let tmp = TempDir::new().unwrap();
+    let (sandbox, staged_efi) = seed_sandbox(tmp.path());
+    // Seed valid PE32+ steamcl.efi so RepairSteamOsEntry can verify and restore SteamOS entry
+    fs::write(
+        sandbox.esp_dir().join("EFI/steamos/steamcl.efi"),
+        minimal_valid_uefi_pe(b"STEAMCL_VARLINK"),
+    )
+    .unwrap();
+    let sock_path = tmp.path().join("t11.sock");
+    let sock_addr = format!("unix:{}", sock_path.display());
+
+    // SAFETY: `geteuid` has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let core = Arc::new(HelperCore::new(SteamOsPlatform::sandbox(sandbox.clone())));
+    let service = DeckBootVarlinkService::new(core, PeerAuthPolicy::new([uid], []));
+
+    let (tx, rx) = oneshot::channel::<()>();
+    let sock_for_thread = sock_path.clone();
+    let server_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = bind_unix_listener(&sock_for_thread).unwrap();
+            serve_varlink_with_shutdown(listener, service, None, async move {
+                let _ = rx.await;
+            })
+            .await
+            .unwrap();
+        });
+    });
+
+    for _ in 0..50 {
+        if sock_path.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 1. Introspection lists all 7 new whitelisted methods
+    let intro = run_varlinkctl(&["introspect", &sock_addr, "io.deckboot.Helper"]);
+    assert!(intro.status.success());
+    let intro_out = String::from_utf8_lossy(&intro.stdout);
+    for method in [
+        "RunDiagnostics",
+        "RunBootGuard",
+        "RepairSteamOsEntry",
+        "CreateSnapshot",
+        "ListSnapshots",
+        "RollbackSnapshot",
+        "ReadAuditLog",
+    ] {
+        assert!(
+            intro_out.contains(method),
+            "IDL missing method {method}:\n{intro_out}"
+        );
+    }
+
+    // 2. Install & write initial config
+    let install_args = serde_json::json!({
+        "efi_source_path": staged_efi.to_string_lossy(),
+        "enable_boot_guard": true,
+        "initial_config_toml": "schema_version = 1\ntimeout_secs = 5\n"
+    })
+    .to_string();
+    assert!(
+        run_varlinkctl(&[
+            "call",
+            &sock_addr,
+            "io.deckboot.Helper.Install",
+            &install_args,
+        ])
+        .status
+        .success()
+    );
+
+    // 3. CreateSnapshot + ListSnapshots
+    let created = run_varlinkctl(&[
+        "call",
+        &sock_addr,
+        "io.deckboot.Helper.CreateSnapshot",
+        "{\"reason\":\"varlink-test\"}",
+    ]);
+    assert!(
+        created.status.success(),
+        "CreateSnapshot failed: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let snap_json: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    let snap_id = snap_json["snapshot_id"].as_str().unwrap().to_string();
+
+    let listed = run_varlinkctl(&["call", &sock_addr, "io.deckboot.Helper.ListSnapshots", "{}"]);
+    assert!(listed.status.success());
+    let list_json: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(list_json["snapshots"].as_array().unwrap().len(), 1);
+    assert_eq!(list_json["snapshots"][0]["snapshot_id"], snap_id);
+
+    // 4. Hijack BootOrder & delete SteamOS entry -> RunDiagnostics detects both with proper risk
+    let _ = fs::remove_file(
+        sandbox
+            .efivars_dir()
+            .join(format!("Boot0001-{EFI_GLOBAL_VARIABLE_GUID_STR}")),
+    );
+    write_efivar(
+        &sandbox.efivars_dir(),
+        EFI_GLOBAL_VARIABLE_GUID_STR,
+        "BootOrder",
+        EFI_VARIABLE_NV_BS_RT,
+        &encode_boot_order(&[]),
+    );
+    let diag = run_varlinkctl(&[
+        "call",
+        &sock_addr,
+        "io.deckboot.Helper.RunDiagnostics",
+        "{}",
+    ]);
+    assert!(diag.status.success());
+    let diag_json: serde_json::Value = serde_json::from_slice(&diag.stdout).unwrap();
+    assert_eq!(diag_json["healthy"], false);
+
+    // 5. The installed guard confirms the target ID that UEFI would arm.
+    let target = r"e612f95e-1111-4222-8333-444455556666:\EFI\STEAMOS\STEAMCL.EFI";
+    let state_path = sandbox.esp_dir().join("EFI/deckboot/state.bin");
+    let pending = boot_config::BootLoopState::idle().arm_for_guarded_auto_boot(target, false);
+    fs::write(&state_path, pending.encode()).unwrap();
+    write_efivar(
+        &sandbox.efivars_dir(),
+        boot_config::handoff::DECKBOOT_HANDOFF_VENDOR_GUID_STR,
+        boot_config::handoff::DECKBOOT_VAR_TARGET_ID,
+        EFI_VARIABLE_VOLATILE_BS_RT,
+        &boot_config::boot_option::encode_utf16le_nul(target),
+    );
+    let bg = run_varlinkctl(&["call", &sock_addr, "io.deckboot.Helper.RunBootGuard", "{}"]);
+    assert!(
+        bg.status.success(),
+        "RunBootGuard failed: {}",
+        String::from_utf8_lossy(&bg.stderr)
+    );
+    let bg_json: serde_json::Value = serde_json::from_slice(&bg.stdout).unwrap();
+    assert_eq!(bg_json["executed"], true);
+    assert_eq!(bg_json["state_bin_confirmed"], true);
+    assert_eq!(
+        boot_config::BootLoopState::decode(&fs::read(state_path).unwrap())
+            .unwrap()
+            .status,
+        boot_config::BootLoopStateStatus::Confirmed,
+    );
+    assert!(bg_json["diagnostics"]["steamos_boot_num"].is_null());
+
+    // 6. RepairSteamOsEntry: unconfirmed fails, confirmed succeeds
+    let repair_denied = run_varlinkctl(&[
+        "call",
+        &sock_addr,
+        "io.deckboot.Helper.RepairSteamOsEntry",
+        "{\"confirmed\":false}",
+    ]);
+    assert!(!repair_denied.status.success());
+
+    let repair_ok = run_varlinkctl(&[
+        "call",
+        &sock_addr,
+        "io.deckboot.Helper.RepairSteamOsEntry",
+        "{\"confirmed\":true}",
+    ]);
+    assert!(
+        repair_ok.status.success(),
+        "RepairSteamOsEntry failed: {}",
+        String::from_utf8_lossy(&repair_ok.stderr)
+    );
+
+    // 7. Mutate config then RollbackSnapshot (confirmed=true) restores original config
+    assert!(
+        run_varlinkctl(&[
+            "call",
+            &sock_addr,
+            "io.deckboot.Helper.WriteConfig",
+            "{\"toml_content\":\"schema_version = 1\\ntimeout_secs = 20\\n\"}",
+        ])
+        .status
+        .success()
+    );
+    let denied = serde_json::json!({ "snapshot_id": snap_id, "confirmed": false }).to_string();
+    assert!(
+        !run_varlinkctl(&[
+            "call",
+            &sock_addr,
+            "io.deckboot.Helper.RollbackSnapshot",
+            &denied
+        ])
+        .status
+        .success()
+    );
+    let rb_req = serde_json::json!({ "snapshot_id": snap_id, "confirmed": true }).to_string();
+    let rb = run_varlinkctl(&[
+        "call",
+        &sock_addr,
+        "io.deckboot.Helper.RollbackSnapshot",
+        &rb_req,
+    ]);
+    assert!(
+        rb.status.success(),
+        "RollbackSnapshot failed: {}",
+        String::from_utf8_lossy(&rb.stderr)
+    );
+    let restored_cfg =
+        fs::read_to_string(sandbox.esp_dir().join("EFI/deckboot/deckboot.toml")).unwrap();
+    assert!(restored_cfg.contains("timeout_secs = 5"), "{restored_cfg}");
+
+    // 8. ReadAuditLog returns structured audit entries
+    let audit = run_varlinkctl(&[
+        "call",
+        &sock_addr,
+        "io.deckboot.Helper.ReadAuditLog",
+        "{\"limit\":10}",
+    ]);
+    assert!(
+        audit.status.success(),
+        "ReadAuditLog failed: {}",
+        String::from_utf8_lossy(&audit.stderr)
+    );
+    let audit_json: serde_json::Value = serde_json::from_slice(&audit.stdout).unwrap();
+    assert!(audit_json["records"].as_array().unwrap().len() >= 5);
+
+    let _ = tx.send(());
+    server_thread.join().unwrap();
 }

@@ -7,19 +7,32 @@ use boot_config::handoff::{
     DECKBOOT_HANDOFF_VENDOR_GUID_STR, DECKBOOT_VAR_DEVICE_PART_UUID, DECKBOOT_VAR_SOURCE,
     DECKBOOT_VAR_TARGET_ID, DECKBOOT_VAR_TARGET_PART_UUID, DECKBOOT_VAR_TIME_EXEC_USEC,
     DECKBOOT_VAR_TIME_INIT_USEC, DECKBOOT_VAR_VERSION, UAPI_LOADER_VENDOR_GUID_STR,
-    UAPI_VAR_LOADER_DEVICE_PART_UUID, UAPI_VAR_LOADER_INFO, decode_handoff_string,
-    decode_handoff_u64_decimal,
+    UAPI_VAR_LOADER_DEVICE_PART_UUID, UAPI_VAR_LOADER_INFO, UAPI_VAR_LOADER_TIME_EXEC_USEC,
+    UAPI_VAR_LOADER_TIME_INIT_USEC, decode_handoff_string, decode_handoff_u64_decimal,
 };
 use boot_config::{NVRAM_BOOT_LABEL, VERSION};
 use sha2::{Digest, Sha256};
 
+use crate::audit::{
+    AuditLogReport, clear_expected_efi_sha256, load_expected_efi_sha256, read_audit_records,
+    save_expected_efi_sha256,
+};
+use crate::boot_guard::{
+    BootGuardRunReport, RepairSteamOsReport, guard_config, repair_steamos_boot_entry,
+    run_silent_boot_guard,
+};
 use crate::device_path::{build_gpt_hd_device_path, format_uefi_guid, parse_uefi_guid};
+use crate::diagnostics::{DiagnosticsReport, run_efi_diagnostics};
 use crate::model::{
     BootGuardReport, BootHandoffSummary, DECKBOOT_CONFIG_FILENAME, DECKBOOT_EFI_FILENAME,
     DECKBOOT_EFI_UEFI_PATH, FirmwareBootEntryInfo, GPT_ESP_TYPE_GUID, HelperError, HelperStatus,
     HostEspCandidate, HostEspInfo, InstallReport, InstallRequest, MAX_CONFIG_BYTES, MAX_EFI_BYTES,
     MIN_ESP_FREE_BYTES, PreflightReport, SecureBootState, UninstallReport, UninstallRequest,
     WriteConfigReport,
+};
+use crate::snapshots::{
+    RollbackSnapshotReport, SnapshotListReport, SnapshotSummary, create_boot_snapshot,
+    list_boot_snapshots, rollback_boot_snapshot,
 };
 use crate::traits::{
     EspBackend, FirmwareBackend, HelperDispatch, HelperPlatform, HostProbe, ServiceBackend,
@@ -41,6 +54,85 @@ impl<P: HelperPlatform> HelperCore<P> {
     #[must_use]
     pub fn platform(&self) -> &P {
         &self.platform
+    }
+
+    pub(crate) fn save_expected_efi_hash(&self, sha256: &str) -> Result<(), HelperError> {
+        if let Some(state_dir) = self.platform.service().state_dir() {
+            save_expected_efi_sha256(&state_dir, sha256)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn load_expected_efi_hash(&self) -> Result<Option<String>, HelperError> {
+        match self.platform.service().state_dir() {
+            Some(state_dir) => load_expected_efi_sha256(&state_dir),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn clear_expected_efi_hash(&self) -> Result<(), HelperError> {
+        if let Some(state_dir) = self.platform.service().state_dir() {
+            clear_expected_efi_sha256(&state_dir)?;
+        }
+        Ok(())
+    }
+
+    /// Reads structured JSONL audit records from `<state_dir>/audit.jsonl`.
+    pub fn read_audit_log(&self, limit: Option<u32>) -> Result<AuditLogReport, HelperError> {
+        match self.platform.service().audit_dir() {
+            Some(state_dir) => read_audit_records(&state_dir, limit),
+            None => Ok(AuditLogReport {
+                records: Vec::new(),
+                total_valid_records: 0,
+                skipped_corrupt_lines: 0,
+            }),
+        }
+    }
+
+    /// Executes read-only EFI Health Diagnostics classifying low-risk auto-healable vs
+    /// high-risk confirmation-required items and reading volatile Boot Handoff Metadata.
+    pub fn run_diagnostics(&self) -> Result<DiagnosticsReport, HelperError> {
+        run_efi_diagnostics(self)
+    }
+
+    /// Runs the shared Silent Boot Guard Self-Healing Engine (ADR-0001, ADR-0007).
+    pub fn run_boot_guard(&self, force: bool) -> Result<BootGuardRunReport, HelperError> {
+        self.audited("boot_guard", |audit| {
+            run_silent_boot_guard(self, force, audit)
+        })
+    }
+
+    /// Confirmed one-click repair restoring the SteamOS `steamcl.efi` Firmware Boot Entry.
+    pub fn repair_steamos_entry(
+        &self,
+        confirmed: bool,
+    ) -> Result<RepairSteamOsReport, HelperError> {
+        self.audited("repair_steamos_entry", |audit| {
+            repair_steamos_boot_entry(self, confirmed, audit)
+        })
+    }
+
+    /// Creates a lightweight Boot Snapshot (NVRAM + `deckboot.toml` + `prev.efi` + SHA-256 manifest).
+    pub fn create_snapshot(&self, reason: Option<String>) -> Result<SnapshotSummary, HelperError> {
+        self.audited("create_snapshot", |audit| {
+            create_boot_snapshot(self, reason, audit)
+        })
+    }
+
+    /// Lists all committed Boot Snapshots, ignoring incomplete `.tmp-*` staging directories.
+    pub fn list_snapshots(&self) -> Result<SnapshotListReport, HelperError> {
+        list_boot_snapshots(self)
+    }
+
+    /// Atomically rolls back `prev.efi`, `deckboot.toml`, and `DeckBoot` NVRAM from a verified snapshot.
+    pub fn rollback_snapshot(
+        &self,
+        snapshot_id: &str,
+        confirmed: bool,
+    ) -> Result<RollbackSnapshotReport, HelperError> {
+        self.audited("rollback_snapshot", |audit| {
+            rollback_boot_snapshot(self, snapshot_id, confirmed, audit)
+        })
     }
 
     /// Runs strict preflight checks:
@@ -85,7 +177,7 @@ impl<P: HelperPlatform> HelperCore<P> {
             }
         };
 
-        let entries = enumerate_boot_entries(self.platform.firmware())?;
+        let entries = enumerate_boot_entries(self.platform.firmware(), selected_esp.as_ref().ok())?;
         let existing_deckboot_entry = entries.iter().find(|e| e.is_deckboot).map(|e| e.boot_num);
         let native_boot_entries: Vec<FirmwareBootEntryInfo> =
             entries.into_iter().filter(|e| e.is_native_os).collect();
@@ -128,7 +220,7 @@ impl<P: HelperPlatform> HelperCore<P> {
         };
 
         let boot_order = read_boot_order(self.platform.firmware())?;
-        let boot_entries = enumerate_boot_entries(self.platform.firmware())?;
+        let boot_entries = enumerate_boot_entries(self.platform.firmware(), selected_esp.as_ref())?;
         let deckboot_boot_num = boot_entries
             .iter()
             .find(|e| e.is_deckboot)
@@ -165,131 +257,156 @@ impl<P: HelperPlatform> HelperCore<P> {
     ///    while preserving all native OS & Insyde firmware entries
     /// 5. Deploys `/opt/deckboot/` and OS service/guard units
     pub fn install(&self, request: InstallRequest) -> Result<InstallReport, HelperError> {
-        match read_secure_boot_state(self.platform.firmware())? {
-            SecureBootState::Disabled => {}
-            SecureBootState::Enabled => {
-                return Err(HelperError::SecureBootEnabled {
-                    detail: "DeckBoot v1 cannot be installed while UEFI Secure Boot is enabled"
-                        .to_string(),
-                });
-            }
-            SecureBootState::Unknown => {
-                return Err(HelperError::SecureBootUnknown {
-                    detail: "cannot confirm SecureBoot == 0; aborting install".to_string(),
-                });
-            }
-        }
-
-        let candidates = self.platform.probe().probe_esp_candidates()?;
-        let esp = select_host_esp(&candidates)
-            .map_err(|detail| HelperError::HostEspInvalid { detail })?;
-        if esp.free_bytes < MIN_ESP_FREE_BYTES {
-            return Err(HelperError::EspInsufficientSpace {
-                available_bytes: esp.free_bytes,
-                required_bytes: MIN_ESP_FREE_BYTES,
-            });
-        }
-
-        let efi_bytes = self
-            .platform
-            .probe()
-            .read_source_efi(&request.efi_source_path)?;
-        validate_uefi_pe32_plus(&efi_bytes)?;
-
-        if let Some(ref toml_content) = request.initial_config_toml {
-            validate_config_toml(toml_content)?;
-        }
-
-        let efi_sha256 = sha256_hex(&efi_bytes);
-        let installed_efi_path = self.platform.esp().atomic_write_deckboot_file(
-            &esp,
-            DECKBOOT_EFI_FILENAME,
-            &efi_bytes,
-            &efi_sha256,
-        )?;
-
-        if let Some(ref toml_content) = request.initial_config_toml {
-            let cfg_bytes = toml_content.as_bytes();
-            let cfg_sha = sha256_hex(cfg_bytes);
-            self.platform.esp().atomic_write_deckboot_file(
-                &esp,
-                DECKBOOT_CONFIG_FILENAME,
-                cfg_bytes,
-                &cfg_sha,
-            )?;
-        }
-
-        let part_uuid = esp
-            .part_uuid
-            .as_deref()
-            .ok_or_else(|| HelperError::HostEspInvalid {
-                detail: "validated Host ESP missing GPT part_uuid".to_string(),
-            })?;
-        let hd_dp = build_gpt_hd_device_path(
-            esp.partition_number,
-            esp.partition_start_lba,
-            esp.partition_size_lba,
-            part_uuid,
-        )?;
-        let file_path_list =
-            append_file_path_node_bytes(&hd_dp, DECKBOOT_EFI_UEFI_PATH).map_err(|e| {
-                HelperError::FirmwareIo {
-                    detail: format!("failed to build UEFI DevicePath: {e:?}"),
+        self.audited("install", |audit| {
+            match read_secure_boot_state(self.platform.firmware())? {
+                SecureBootState::Disabled => {}
+                SecureBootState::Enabled => {
+                    return Err(HelperError::SecureBootEnabled {
+                        detail: "DeckBoot v1 cannot be installed while UEFI Secure Boot is enabled"
+                            .to_string(),
+                    });
                 }
-            })?;
-        let load_opt = EfiLoadOption::new_active(NVRAM_BOOT_LABEL, file_path_list, Vec::new());
-        let encoded_opt = load_opt.encode().map_err(|e| HelperError::FirmwareIo {
-            detail: format!("failed to encode EFI_LOAD_OPTION: {e:?}"),
-        })?;
-
-        let existing_entries = enumerate_boot_entries(self.platform.firmware())?;
-        let existing_nums = self.platform.firmware().list_boot_vars()?;
-        let deckboot_boot_num = existing_entries
-            .iter()
-            .find(|e| e.is_deckboot)
-            .map(|e| e.boot_num)
-            .or_else(|| choose_deckboot_boot_slot(&existing_nums))
-            .ok_or_else(|| HelperError::FirmwareIo {
-                detail: "no free UEFI BootXXXX slot available".to_string(),
-            })?;
-
-        let boot_var_name = format_boot_var_name(deckboot_boot_num);
-        self.platform.firmware().write_var(
-            EFI_GLOBAL_VARIABLE_GUID_STR,
-            &boot_var_name,
-            EFI_VARIABLE_NV_BS_RT,
-            &encoded_opt,
-        )?;
-
-        let current_order = read_boot_order(self.platform.firmware())?;
-        let mut new_order = Vec::with_capacity(current_order.len() + 1);
-        new_order.push(deckboot_boot_num);
-        for num in current_order {
-            if num != deckboot_boot_num && !new_order.contains(&num) {
-                new_order.push(num);
+                SecureBootState::Unknown => {
+                    return Err(HelperError::SecureBootUnknown {
+                        detail: "cannot confirm SecureBoot == 0; aborting install".to_string(),
+                    });
+                }
             }
-        }
-        self.platform.firmware().write_var(
-            EFI_GLOBAL_VARIABLE_GUID_STR,
-            "BootOrder",
-            EFI_VARIABLE_NV_BS_RT,
-            &encode_boot_order(&new_order),
-        )?;
 
-        let deployed = self
-            .platform
-            .service()
-            .deploy_helper_and_units(request.enable_boot_guard)?;
+            let candidates = self.platform.probe().probe_esp_candidates()?;
+            let esp = select_host_esp(&candidates)
+                .map_err(|detail| HelperError::HostEspInvalid { detail })?;
+            if esp.free_bytes < MIN_ESP_FREE_BYTES {
+                return Err(HelperError::EspInsufficientSpace {
+                    available_bytes: esp.free_bytes,
+                    required_bytes: MIN_ESP_FREE_BYTES,
+                });
+            }
 
-        Ok(InstallReport {
-            host_esp_path: esp.mount_path,
-            installed_efi_path,
-            efi_sha256,
-            deckboot_boot_num,
-            boot_order: new_order,
-            boot_guard_enabled: deployed.boot_guard_enabled,
-            deployed_helper_dir: deployed.helper_dir,
-            deployed_units: deployed.units,
+            let efi_bytes = self
+                .platform
+                .probe()
+                .read_source_efi(&request.efi_source_path)?;
+            validate_uefi_pe32_plus(&efi_bytes)?;
+
+            let existing_config = self
+                .platform
+                .esp()
+                .read_deckboot_file(&esp, DECKBOOT_CONFIG_FILENAME)?;
+            let config = match (request.initial_config_toml, existing_config.as_ref()) {
+                (Some(text), _) => text,
+                (None, Some(raw)) => std::str::from_utf8(raw)
+                    .map_err(|e| HelperError::InvalidConfig {
+                        detail: e.to_string(),
+                    })?
+                    .to_owned(),
+                (None, None) => boot_config::BootConfig::default().to_toml(),
+            };
+            let config = guard_config::<P>(&esp, &config, request.enable_boot_guard)?;
+            let write_config = existing_config.as_deref() != Some(config.as_bytes());
+
+            let efi_sha256 = sha256_hex(&efi_bytes);
+            let installed_efi_path = self.platform.esp().atomic_write_deckboot_file(
+                &esp,
+                DECKBOOT_EFI_FILENAME,
+                &efi_bytes,
+                &efi_sha256,
+            )?;
+
+            audit.changes.push(format!(
+                "esp:write:{installed_efi_path}:sha256={efi_sha256}"
+            ));
+            if write_config {
+                let cfg_bytes = config.as_bytes();
+                let cfg_sha = sha256_hex(cfg_bytes);
+                self.platform.esp().atomic_write_deckboot_file(
+                    &esp,
+                    DECKBOOT_CONFIG_FILENAME,
+                    cfg_bytes,
+                    &cfg_sha,
+                )?;
+                audit.changes.push(format!(
+                    "esp:write:{DECKBOOT_CONFIG_FILENAME}:sha256={cfg_sha}"
+                ));
+            }
+
+            let part_uuid =
+                esp.part_uuid
+                    .as_deref()
+                    .ok_or_else(|| HelperError::HostEspInvalid {
+                        detail: "validated Host ESP missing GPT part_uuid".to_string(),
+                    })?;
+            let hd_dp = build_gpt_hd_device_path(
+                esp.partition_number,
+                esp.partition_start_lba,
+                esp.partition_size_lba,
+                part_uuid,
+            )?;
+            let file_path_list = append_file_path_node_bytes(&hd_dp, DECKBOOT_EFI_UEFI_PATH)
+                .map_err(|e| HelperError::FirmwareIo {
+                    detail: format!("failed to build UEFI DevicePath: {e:?}"),
+                })?;
+            let load_opt = EfiLoadOption::new_active(NVRAM_BOOT_LABEL, file_path_list, Vec::new());
+            let encoded_opt = load_opt.encode().map_err(|e| HelperError::FirmwareIo {
+                detail: format!("failed to encode EFI_LOAD_OPTION: {e:?}"),
+            })?;
+
+            let existing_entries = enumerate_boot_entries(self.platform.firmware(), Some(&esp))?;
+            let existing_nums = self.platform.firmware().list_boot_vars()?;
+            let deckboot_boot_num = match existing_entries.iter().find(|e| e.is_deckboot) {
+                Some(entry) => entry.boot_num,
+                None => choose_deckboot_boot_slot(self.platform.firmware(), &existing_nums)?,
+            };
+
+            let boot_var_name = format_boot_var_name(deckboot_boot_num);
+            self.platform.firmware().write_var(
+                EFI_GLOBAL_VARIABLE_GUID_STR,
+                &boot_var_name,
+                EFI_VARIABLE_NV_BS_RT,
+                &encoded_opt,
+            )?;
+            audit.changes.push(format!("nvram:write:{boot_var_name}"));
+
+            let current_order = read_boot_order(self.platform.firmware())?;
+            let mut new_order = Vec::with_capacity(current_order.len() + 1);
+            new_order.push(deckboot_boot_num);
+            for num in current_order {
+                if num != deckboot_boot_num && !new_order.contains(&num) {
+                    new_order.push(num);
+                }
+            }
+            self.platform.firmware().write_var(
+                EFI_GLOBAL_VARIABLE_GUID_STR,
+                "BootOrder",
+                EFI_VARIABLE_NV_BS_RT,
+                &encode_boot_order(&new_order),
+            )?;
+
+            audit
+                .changes
+                .push(format!("nvram:write:BootOrder={new_order:?}"));
+            let deployed = self
+                .platform
+                .service()
+                .deploy_helper_and_units(request.enable_boot_guard)?;
+
+            audit.changes.push(format!(
+                "service:deploy:boot_guard={}",
+                deployed.boot_guard_enabled
+            ));
+            self.save_expected_efi_hash(&efi_sha256)?;
+            audit.changes.push("state:write:install_state.json".into());
+            audit.details = format!("Installed DeckBoot onto Host ESP {}", esp.mount_path);
+            Ok(InstallReport {
+                host_esp_path: esp.mount_path,
+                installed_efi_path,
+                efi_sha256,
+                deckboot_boot_num,
+                boot_order: new_order,
+                boot_guard_enabled: deployed.boot_guard_enabled,
+                deployed_helper_dir: deployed.helper_dir,
+                deployed_units: deployed.units,
+            })
         })
     }
 
@@ -300,7 +417,10 @@ impl<P: HelperPlatform> HelperCore<P> {
     /// 4. Removes `<host_esp>/EFI/deckboot/`
     /// 5. Removes OS service/guard units and `/opt/deckboot/` (optionally keeping snapshots)
     pub fn uninstall(&self, request: UninstallRequest) -> Result<UninstallReport, HelperError> {
-        let entries = enumerate_boot_entries(self.platform.firmware())?;
+        self.audited("uninstall", |audit| {
+        let candidates = self.platform.probe().probe_esp_candidates()?;
+        let selected_esp = select_host_esp(&candidates);
+        let entries = enumerate_boot_entries(self.platform.firmware(), selected_esp.as_ref().ok())?;
         let native_nums: Vec<u16> = entries
             .iter()
             .filter(|e| e.is_native_os)
@@ -349,29 +469,34 @@ impl<P: HelperPlatform> HelperCore<P> {
             &encode_boot_order(&restored_order),
         )?;
 
+        audit.changes.push(format!("nvram:write:BootOrder={restored_order:?}"));
         for &num in &deckboot_nums {
             self.platform
                 .firmware()
                 .delete_var(EFI_GLOBAL_VARIABLE_GUID_STR, &format_boot_var_name(num))?;
+            audit.changes.push(format!("nvram:delete:Boot{num:04X}"));
         }
         for &num in &ephemeral_nums {
             self.platform
                 .firmware()
                 .delete_var(EFI_GLOBAL_VARIABLE_GUID_STR, &format_boot_var_name(num))?;
+            audit.changes.push(format!("nvram:delete:Boot{num:04X}"));
         }
 
-        let candidates = self.platform.probe().probe_esp_candidates()?;
-        let removed_esp_dir = match select_host_esp(&candidates) {
+        let removed_esp_dir = match selected_esp {
             Ok(esp) => self.platform.esp().remove_deckboot_dir(&esp)?,
             Err(_) => false,
         };
 
+        if removed_esp_dir { audit.changes.push("esp:remove:EFI/deckboot".into()); }
+        self.clear_expected_efi_hash()?;
+        audit.changes.push("state:remove:install_state.json".into());
         let removed_svc = self
             .platform
             .service()
             .remove_service_and_helper(request.keep_snapshots)?;
 
-        Ok(UninstallReport {
+        let report = UninstallReport {
             restored_boot_order: restored_order,
             removed_deckboot_boot_num: deckboot_nums.first().copied(),
             removed_ephemeral_boot_num: ephemeral_nums.first().copied(),
@@ -379,35 +504,89 @@ impl<P: HelperPlatform> HelperCore<P> {
             removed_units: removed_svc.removed_units,
             removed_helper_dir: removed_svc.removed_helper_dir,
             snapshots_preserved: removed_svc.snapshots_preserved,
+        };
+        audit.changes.push(format!("service:remove:{:?}:keep_snapshots={}", report.removed_units, report.snapshots_preserved));
+        Ok(report)
         })
     }
 
     /// Enables or disables the optional Boot Guard service without altering other OS boot entries.
     pub fn set_boot_guard(&self, enabled: bool) -> Result<BootGuardReport, HelperError> {
-        self.platform.service().set_boot_guard_enabled(enabled)
+        self.audited("set_boot_guard", |audit| {
+            let candidates = self.platform.probe().probe_esp_candidates()?;
+            let esp = select_host_esp(&candidates)
+                .map_err(|detail| HelperError::HostEspInvalid { detail })?;
+            let previous = self
+                .platform
+                .esp()
+                .read_deckboot_file(&esp, DECKBOOT_CONFIG_FILENAME)?;
+            let text = match previous.as_deref() {
+                Some(data) => std::str::from_utf8(data)
+                    .map_err(|e| HelperError::InvalidConfig {
+                        detail: e.to_string(),
+                    })?
+                    .to_owned(),
+                None => boot_config::BootConfig::default().to_toml(),
+            };
+            let updated = guard_config::<P>(&esp, &text, enabled)?;
+            let service = self.platform.service();
+            let was_enabled = service.is_boot_guard_enabled()?;
+            let report = service.set_boot_guard_enabled(enabled)?;
+            audit.changes.push(format!(
+                "service:{}:enabled={}",
+                report.unit_name, report.enabled
+            ));
+            if text != updated {
+                let hash = sha256_hex(updated.as_bytes());
+                if let Err(err) = self.platform.esp().atomic_write_deckboot_file(
+                    &esp,
+                    DECKBOOT_CONFIG_FILENAME,
+                    updated.as_bytes(),
+                    &hash,
+                ) {
+                    service.set_boot_guard_enabled(was_enabled)?;
+                    audit
+                        .changes
+                        .push(format!("service:reverted:enabled={was_enabled}"));
+                    return Err(err);
+                }
+                audit.changes.push(format!(
+                    "esp:write:{DECKBOOT_CONFIG_FILENAME}:sha256={hash}"
+                ));
+            }
+            Ok(report)
+        })
     }
 
     /// Validates and atomically writes `<host_esp>/EFI/deckboot/deckboot.toml`.
     pub fn write_config(&self, toml_content: &str) -> Result<WriteConfigReport, HelperError> {
-        validate_config_toml(toml_content)?;
+        self.audited("write_config", |audit| {
+            let candidates = self.platform.probe().probe_esp_candidates()?;
+            let esp = select_host_esp(&candidates)
+                .map_err(|detail| HelperError::HostEspInvalid { detail })?;
 
-        let candidates = self.platform.probe().probe_esp_candidates()?;
-        let esp = select_host_esp(&candidates)
-            .map_err(|detail| HelperError::HostEspInvalid { detail })?;
+            let config = guard_config::<P>(
+                &esp,
+                toml_content,
+                self.platform.service().is_boot_guard_enabled()?,
+            )?;
+            let bytes = config.as_bytes();
+            let sha256 = sha256_hex(bytes);
+            let config_path = self.platform.esp().atomic_write_deckboot_file(
+                &esp,
+                DECKBOOT_CONFIG_FILENAME,
+                bytes,
+                &sha256,
+            )?;
 
-        let bytes = toml_content.as_bytes();
-        let sha256 = sha256_hex(bytes);
-        let config_path = self.platform.esp().atomic_write_deckboot_file(
-            &esp,
-            DECKBOOT_CONFIG_FILENAME,
-            bytes,
-            &sha256,
-        )?;
-
-        Ok(WriteConfigReport {
-            config_path,
-            bytes_written: bytes.len() as u64,
-            sha256,
+            audit
+                .changes
+                .push(format!("esp:write:{config_path}:sha256={sha256}"));
+            Ok(WriteConfigReport {
+                config_path,
+                bytes_written: bytes.len() as u64,
+                sha256,
+            })
         })
     }
 }
@@ -435,6 +614,38 @@ impl<P: HelperPlatform + Send + Sync> HelperDispatch for HelperCore<P> {
 
     fn write_config(&self, toml_content: &str) -> Result<WriteConfigReport, HelperError> {
         HelperCore::write_config(self, toml_content)
+    }
+
+    fn read_audit_log(&self, limit: Option<u32>) -> Result<AuditLogReport, HelperError> {
+        HelperCore::read_audit_log(self, limit)
+    }
+
+    fn run_diagnostics(&self) -> Result<DiagnosticsReport, HelperError> {
+        HelperCore::run_diagnostics(self)
+    }
+
+    fn run_boot_guard(&self, force: bool) -> Result<BootGuardRunReport, HelperError> {
+        HelperCore::run_boot_guard(self, force)
+    }
+
+    fn repair_steamos_entry(&self, confirmed: bool) -> Result<RepairSteamOsReport, HelperError> {
+        HelperCore::repair_steamos_entry(self, confirmed)
+    }
+
+    fn create_snapshot(&self, reason: Option<String>) -> Result<SnapshotSummary, HelperError> {
+        HelperCore::create_snapshot(self, reason)
+    }
+
+    fn list_snapshots(&self) -> Result<SnapshotListReport, HelperError> {
+        HelperCore::list_snapshots(self)
+    }
+
+    fn rollback_snapshot(
+        &self,
+        snapshot_id: &str,
+        confirmed: bool,
+    ) -> Result<RollbackSnapshotReport, HelperError> {
+        HelperCore::rollback_snapshot(self, snapshot_id, confirmed)
     }
 }
 
@@ -515,7 +726,9 @@ pub fn validate_uefi_pe32_plus(bytes: &[u8]) -> Result<(), HelperError> {
     Ok(())
 }
 
-fn validate_config_toml(toml_content: &str) -> Result<(), HelperError> {
+pub(crate) fn validate_config_toml(
+    toml_content: &str,
+) -> Result<toml_edit::DocumentMut, HelperError> {
     if toml_content.len() > MAX_CONFIG_BYTES {
         return Err(HelperError::InvalidConfig {
             detail: format!(
@@ -524,13 +737,22 @@ fn validate_config_toml(toml_content: &str) -> Result<(), HelperError> {
             ),
         });
     }
-    toml::from_str::<toml::Table>(toml_content).map_err(|e| HelperError::InvalidConfig {
-        detail: format!("TOML syntax error: {e}"),
+    boot_config::BootConfig::from_toml_str(toml_content).map_err(|e| {
+        HelperError::InvalidConfig {
+            detail: format!("UEFI configuration error: {e}"),
+        }
     })?;
-    Ok(())
+    toml_content
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| HelperError::InvalidConfig {
+            detail: format!("TOML syntax error: {e}"),
+        })
 }
 
-fn choose_deckboot_boot_slot(existing_nums: &[u16]) -> Option<u16> {
+pub(crate) fn choose_deckboot_boot_slot(
+    fw: &impl FirmwareBackend,
+    existing_nums: &[u16],
+) -> Result<u16, HelperError> {
     let is_occupied = |n: u16| existing_nums.contains(&n);
     // Prefer standard OS range first; skip Insyde firmware range 0x2000..=0x2FFF and keep
     // 0x0080..=0x00FF as last resort since DeckBoot reserves that range for Ephemeral Boot Slot.
@@ -542,12 +764,22 @@ fn choose_deckboot_boot_slot(existing_nums: &[u16]) -> Option<u16> {
     ];
     for range in ranges {
         for candidate in range {
-            if !is_occupied(candidate) {
-                return Some(candidate);
+            // Windows probes a bounded subset of Boot####. Verify actual vacancy before writing.
+            if !is_occupied(candidate)
+                && fw
+                    .read_var(
+                        EFI_GLOBAL_VARIABLE_GUID_STR,
+                        &format_boot_var_name(candidate),
+                    )?
+                    .is_none()
+            {
+                return Ok(candidate);
             }
         }
     }
-    None
+    Err(HelperError::FirmwareIo {
+        detail: "no free UEFI BootXXXX slot available".into(),
+    })
 }
 
 /// Computes lowercase hex SHA-256 digest of `bytes`.
@@ -699,8 +931,16 @@ pub(crate) fn read_boot_order(fw: &impl FirmwareBackend) -> Result<Vec<u16>, Hel
     }
 }
 
+pub(crate) fn on_partition(uuid: Option<&str>, esp: &HostEspCandidate) -> bool {
+    uuid.zip(esp.part_uuid.as_deref()).is_some_and(|(a, b)| {
+        a.trim_matches(['{', '}'])
+            .eq_ignore_ascii_case(b.trim_matches(['{', '}']))
+    })
+}
+
 pub(crate) fn enumerate_boot_entries(
     fw: &impl FirmwareBackend,
+    host: Option<&HostEspCandidate>,
 ) -> Result<Vec<FirmwareBootEntryInfo>, HelperError> {
     let mut nums = fw.list_boot_vars()?;
     nums.sort_unstable();
@@ -717,18 +957,22 @@ pub(crate) fn enumerate_boot_entries(
         };
 
         let active = (opt.attributes & LOAD_OPTION_ACTIVE) != 0;
-        let is_ephemeral = opt.is_ephemeral();
+        let is_firmware_generic = (0x2000..=0x2FFF).contains(&boot_num);
+        let is_ephemeral = !is_firmware_generic && opt.is_ephemeral();
         let (guid_bytes, efi_file_path) =
             extract_load_option_gpt_uuid_and_path(&opt.file_path_list);
         let gpt_part_uuid = guid_bytes.map(|g| format_uefi_guid(&g));
-        let is_deckboot = !is_ephemeral
-            && (opt.description == NVRAM_BOOT_LABEL
-                || efi_file_path
-                    .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(DECKBOOT_EFI_UEFI_PATH)));
-        let is_firmware_generic = (0x2000..=0x2FFF).contains(&boot_num);
+        let own_path = efi_file_path
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case(DECKBOOT_EFI_UEFI_PATH));
+        let is_deckboot = active
+            && !is_firmware_generic
+            && !is_ephemeral
+            && opt.description == NVRAM_BOOT_LABEL
+            && own_path
+            && host.is_some_and(|esp| on_partition(gpt_part_uuid.as_deref(), esp));
         let is_native_os = active
-            && !is_deckboot
+            && !own_path
             && !is_ephemeral
             && !is_firmware_generic
             && efi_file_path.as_deref().is_some_and(|p| !p.is_empty());
@@ -754,11 +998,13 @@ pub(crate) fn read_boot_handoff(
     let read_str = |guid: &str, name: &str| -> Result<Option<String>, HelperError> {
         Ok(fw
             .read_var(guid, name)?
+            .filter(|rec| rec.attributes == boot_config::boot_option::EFI_VARIABLE_VOLATILE_BS_RT)
             .and_then(|rec| decode_handoff_string(&rec.data)))
     };
     let read_u64 = |guid: &str, name: &str| -> Result<Option<u64>, HelperError> {
         Ok(fw
             .read_var(guid, name)?
+            .filter(|rec| rec.attributes == boot_config::boot_option::EFI_VARIABLE_VOLATILE_BS_RT)
             .and_then(|rec| decode_handoff_u64_decimal(&rec.data)))
     };
 
@@ -776,18 +1022,30 @@ pub(crate) fn read_boot_handoff(
     let time_init_usec = read_u64(
         DECKBOOT_HANDOFF_VENDOR_GUID_STR,
         DECKBOOT_VAR_TIME_INIT_USEC,
-    )?;
+    )?
+    .or(read_u64(
+        UAPI_LOADER_VENDOR_GUID_STR,
+        UAPI_VAR_LOADER_TIME_INIT_USEC,
+    )?);
     let time_exec_usec = read_u64(
         DECKBOOT_HANDOFF_VENDOR_GUID_STR,
         DECKBOOT_VAR_TIME_EXEC_USEC,
-    )?;
+    )?
+    .or(read_u64(
+        UAPI_LOADER_VENDOR_GUID_STR,
+        UAPI_VAR_LOADER_TIME_EXEC_USEC,
+    )?);
     let uapi_loader_info = read_str(UAPI_LOADER_VENDOR_GUID_STR, UAPI_VAR_LOADER_INFO)?;
     let uapi_device_part_uuid = read_str(
         UAPI_LOADER_VENDOR_GUID_STR,
         UAPI_VAR_LOADER_DEVICE_PART_UUID,
     )?;
 
-    let booted_via_deckboot = deckboot_version.is_some() || source.is_some();
+    let booted_via_deckboot = deckboot_version.is_some()
+        || source.is_some()
+        || uapi_loader_info
+            .as_deref()
+            .is_some_and(|info| info.split_whitespace().next() == Some("DeckBoot"));
 
     Ok(BootHandoffSummary {
         booted_via_deckboot,
@@ -803,7 +1061,7 @@ pub(crate) fn read_boot_handoff(
     })
 }
 
-fn normalize_mount_path(raw: &str) -> String {
+pub(crate) fn normalize_mount_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed == "/" {
         return "/".to_string();
@@ -811,7 +1069,7 @@ fn normalize_mount_path(raw: &str) -> String {
     trimmed.trim_end_matches('/').to_string()
 }
 
-fn is_forbidden_efi_mount(normalized_mount: &str) -> bool {
+pub(crate) fn is_forbidden_efi_mount(normalized_mount: &str) -> bool {
     let lower = normalized_mount.to_ascii_lowercase();
     lower == "/efi"
         || lower == "/boot/efi"
@@ -819,7 +1077,7 @@ fn is_forbidden_efi_mount(normalized_mount: &str) -> bool {
         || lower.ends_with("/boot/efi")
 }
 
-fn is_steamos_ab_slot_label(label: &str) -> bool {
+pub(crate) fn is_steamos_ab_slot_label(label: &str) -> bool {
     let lower = label.trim().to_ascii_lowercase();
     lower == "efi-a"
         || lower == "efi-b"
@@ -827,7 +1085,7 @@ fn is_steamos_ab_slot_label(label: &str) -> bool {
         || lower.starts_with("efi-b-")
 }
 
-fn is_steamos_ab_slot_device(dev: &str) -> bool {
+pub(crate) fn is_steamos_ab_slot_device(dev: &str) -> bool {
     let lower = dev.to_ascii_lowercase();
     lower.contains("efi-a")
         || lower.contains("efi-b")

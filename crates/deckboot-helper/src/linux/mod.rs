@@ -112,6 +112,7 @@ impl SteamOsPlatform {
 }
 
 impl HelperPlatform for SteamOsPlatform {
+    const GUARD_LOADER_PATH: Option<&'static str> = Some(crate::STEAMOS_LOADER_UEFI_PATH);
     type Firmware = EfivarfsBackend;
     type Esp = FsEspBackend;
     type Service = SteamOsServiceBackend;

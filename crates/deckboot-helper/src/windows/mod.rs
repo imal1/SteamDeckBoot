@@ -46,6 +46,8 @@ impl Default for WindowsPlatform {
 }
 
 impl HelperPlatform for WindowsPlatform {
+    const GUARD_LOADER_PATH: Option<&'static str> =
+        Some(crate::windows_logic::WINDOWS_LOADER_UEFI_PATH);
     type Firmware = WindowsFirmwareBackend;
     type Esp = FsEspBackend;
     type Service = WindowsTaskSchedulerBackend;

@@ -324,6 +324,13 @@ pub fn bytes_to_lba(bytes: u64, bytes_per_sector: u32) -> Result<u64, HelperErro
 /// - Rejects SteamOS A/B Slot EFI partitions (`efi-A` / `efi-B`) even when dual-booting Windows
 /// - Rejects non-fixed drives (`DRIVE_REMOVABLE`, etc.) when `drive_type` is reported
 pub fn convert_windows_volume(vol: &RawWindowsVolumeInfo) -> Result<HostEspCandidate, String> {
+    convert_volume(vol, false)
+}
+
+fn convert_volume(
+    vol: &RawWindowsVolumeInfo,
+    include_ab_for_diagnostics: bool,
+) -> Result<HostEspCandidate, String> {
     if !vol.is_gpt {
         return Err("volume is not on a GPT partition".to_string());
     }
@@ -340,17 +347,15 @@ pub fn convert_windows_volume(vol: &RawWindowsVolumeInfo) -> Result<HostEspCandi
         normalize_volume_guid_path(&vol.volume_guid_path).map_err(|e| e.to_string())?;
     let device_path = volume_device_open_path(&mount_path).map_err(|e| e.to_string())?;
 
-    if let Some(ref name) = vol.partition_name {
-        let lower = name.trim().to_ascii_lowercase();
-        if lower == "efi-a"
-            || lower == "efi-b"
-            || lower.starts_with("efi-a-")
-            || lower.starts_with("efi-b-")
-        {
-            return Err(format!(
-                "partition name '{name}' is a forbidden SteamOS A/B Slot EFI"
-            ));
-        }
+    let ab_slot = vol
+        .partition_name
+        .as_deref()
+        .is_some_and(crate::core::is_steamos_ab_slot_label);
+    if ab_slot && !include_ab_for_diagnostics {
+        return Err(format!(
+            "partition {:?} is a forbidden SteamOS A/B Slot EFI",
+            vol.partition_name
+        ));
     }
 
     let normalized_type = vol
@@ -358,7 +363,7 @@ pub fn convert_windows_volume(vol: &RawWindowsVolumeInfo) -> Result<HostEspCandi
         .as_deref()
         .and_then(|g| parse_uefi_guid(g).ok())
         .map(|b| format_uefi_guid(&b));
-    if normalized_type.as_deref() != Some(GPT_ESP_TYPE_GUID) {
+    if !ab_slot && normalized_type.as_deref() != Some(GPT_ESP_TYPE_GUID) {
         return Err(format!(
             "partition type {:?} does not match PARTITION_SYSTEM_GUID ({GPT_ESP_TYPE_GUID})",
             vol.partition_type_guid
@@ -394,15 +399,24 @@ pub fn convert_windows_volume(vol: &RawWindowsVolumeInfo) -> Result<HostEspCandi
         mount_path,
         device_path: Some(device_path),
         part_label,
-        part_type_guid: Some(GPT_ESP_TYPE_GUID.to_string()),
+        part_type_guid: normalized_type,
         part_uuid: Some(part_uuid),
         partition_number: vol.partition_number,
         partition_start_lba: start_lba,
         partition_size_lba: size_lba,
         free_bytes: vol.free_bytes,
         total_bytes: vol.total_bytes,
-        writable: !vol.read_only,
+        writable: !ab_slot && !vol.read_only,
     })
+}
+
+/// Retain A/B partitions for diagnostics. These remain read-only and cannot pass Host ESP validation.
+#[must_use]
+pub fn windows_probe_candidates(volumes: &[RawWindowsVolumeInfo]) -> Vec<HostEspCandidate> {
+    volumes
+        .iter()
+        .filter_map(|v| convert_volume(v, true).ok())
+        .collect()
 }
 
 /// Filters raw Windows volumes down to valid internal GPT Host ESP candidates.
@@ -724,7 +738,24 @@ pub enum WindowsCliCommand {
     WriteConfig {
         config_path: String,
     },
-    BootGuard,
+    BootGuard {
+        force: bool,
+    },
+    Diagnose,
+    RepairSteamOs {
+        confirmed: bool,
+    },
+    SnapshotCreate {
+        reason: Option<String>,
+    },
+    SnapshotList,
+    SnapshotRollback {
+        snapshot_id: String,
+        confirmed: bool,
+    },
+    ReadAuditLog {
+        limit: Option<u32>,
+    },
 }
 
 impl WindowsCliCommand {
@@ -770,7 +801,53 @@ impl WindowsCliCommand {
                 "--config".to_string(),
                 config_path.clone(),
             ],
-            Self::BootGuard => vec!["boot-guard".to_string()],
+            Self::BootGuard { force } => {
+                let mut out = vec!["boot-guard".to_string()];
+                if *force {
+                    out.push("--force".to_string());
+                }
+                out
+            }
+            Self::Diagnose => vec!["diagnose".to_string()],
+            Self::RepairSteamOs { confirmed } => {
+                let mut out = vec!["repair-steamos".to_string()];
+                if *confirmed {
+                    out.push("--confirm".to_string());
+                }
+                out
+            }
+            Self::SnapshotCreate { reason } => {
+                let mut out = vec!["snapshot".to_string(), "create".to_string()];
+                if let Some(r) = reason {
+                    out.push("--reason".to_string());
+                    out.push(r.clone());
+                }
+                out
+            }
+            Self::SnapshotList => vec!["snapshot".to_string(), "list".to_string()],
+            Self::SnapshotRollback {
+                snapshot_id,
+                confirmed,
+            } => {
+                let mut out = vec![
+                    "snapshot".to_string(),
+                    "rollback".to_string(),
+                    "--id".to_string(),
+                    snapshot_id.clone(),
+                ];
+                if *confirmed {
+                    out.push("--confirm".to_string());
+                }
+                out
+            }
+            Self::ReadAuditLog { limit } => {
+                let mut out = vec!["audit-log".to_string()];
+                if let Some(n) = limit {
+                    out.push("--limit".to_string());
+                    out.push(n.to_string());
+                }
+                out
+            }
         }
     }
 }
@@ -883,7 +960,15 @@ pub fn parse_windows_cli_args(args: &[String]) -> Result<WindowsCliAction, Strin
     }
 
     let subcommand = args[0].as_str();
-    let rest = &args[1..];
+    let (snapshot_action, rest) = if subcommand == "snapshot" {
+        let action = args
+            .get(1)
+            .map(String::as_str)
+            .ok_or_else(|| "snapshot requires an action: create, list, or rollback".to_string())?;
+        (Some(action), &args[2..])
+    } else {
+        (None, &args[1..])
+    };
 
     let mut elevate_if_needed = false;
     let mut efi_source: Option<String> = None;
@@ -892,6 +977,11 @@ pub fn parse_windows_cli_args(args: &[String]) -> Result<WindowsCliAction, Strin
     let mut keep_snapshots = false;
     let mut enable_flag = false;
     let mut disable_flag = false;
+    let mut force_flag = false;
+    let mut confirm_flag = false;
+    let mut reason: Option<String> = None;
+    let mut snapshot_id: Option<String> = None;
+    let mut limit: Option<u32> = None;
 
     let mut i = 0;
     while i < rest.len() {
@@ -915,6 +1005,32 @@ pub fn parse_windows_cli_args(args: &[String]) -> Result<WindowsCliAction, Strin
             "--keep-snapshots" => keep_snapshots = true,
             "--enable" => enable_flag = true,
             "--disable" => disable_flag = true,
+            "--force" => force_flag = true,
+            "--confirm" => confirm_flag = true,
+            "--reason" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "--reason requires a description".to_string())?;
+                reason = Some(val.clone());
+            }
+            "--id" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "--id requires a snapshot_id".to_string())?;
+                snapshot_id = Some(val.clone());
+            }
+            "--limit" => {
+                i += 1;
+                let val = rest
+                    .get(i)
+                    .ok_or_else(|| "--limit requires a positive integer".to_string())?;
+                let parsed = val
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --limit value: {val}"))?;
+                limit = Some(parsed);
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
@@ -923,7 +1039,29 @@ pub fn parse_windows_cli_args(args: &[String]) -> Result<WindowsCliAction, Strin
     let command = match subcommand {
         "preflight" => WindowsCliCommand::Preflight,
         "status" => WindowsCliCommand::Status,
-        "boot-guard" => WindowsCliCommand::BootGuard,
+        "boot-guard" => WindowsCliCommand::BootGuard { force: force_flag },
+        "diagnose" => WindowsCliCommand::Diagnose,
+        "repair-steamos" => WindowsCliCommand::RepairSteamOs {
+            confirmed: confirm_flag,
+        },
+        "snapshot" => match snapshot_action.unwrap_or_default() {
+            "create" => WindowsCliCommand::SnapshotCreate { reason },
+            "list" => WindowsCliCommand::SnapshotList,
+            "rollback" => {
+                let id = snapshot_id
+                    .ok_or_else(|| "snapshot rollback requires --id <snapshot_id>".to_string())?;
+                WindowsCliCommand::SnapshotRollback {
+                    snapshot_id: id,
+                    confirmed: confirm_flag,
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unknown snapshot action '{other}' (expected create, list, or rollback)"
+                ));
+            }
+        },
+        "audit-log" => WindowsCliCommand::ReadAuditLog { limit },
         "install" => {
             let efi_source_path =
                 efi_source.ok_or_else(|| "install requires --efi <path>".to_string())?;
@@ -959,3 +1097,6 @@ pub fn parse_windows_cli_args(args: &[String]) -> Result<WindowsCliAction, Strin
         elevate_if_needed,
     })
 }
+
+/// Windows Boot Manager on the Host ESP, as discovered by DeckBoot UEFI.
+pub const WINDOWS_LOADER_UEFI_PATH: &str = r"\EFI\Microsoft\Boot\bootmgfw.efi";

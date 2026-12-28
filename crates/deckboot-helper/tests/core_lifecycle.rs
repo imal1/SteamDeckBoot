@@ -484,7 +484,7 @@ fn install_writes_only_deckboot_efi_creates_nvram_entry_prepends_boot_order_and_
         .install(InstallRequest {
             efi_source_path: "/tmp/deckboot.efi".to_string(),
             enable_boot_guard: true,
-            initial_config_toml: Some("version = 1\ntimeout_secs = 5\n".to_string()),
+            initial_config_toml: Some("schema_version = 1\ntimeout_secs = 5\n".to_string()),
         })
         .unwrap();
 
@@ -566,7 +566,7 @@ fn write_config_validates_toml_enforces_size_limit_and_writes_only_deckboot_toml
     assert!(matches!(err, HelperError::InvalidConfig { .. }));
 
     // Valid TOML succeeds and computes exact SHA-256
-    let valid_toml = "version = 1\ndefault_target = \"steamos\"\ntimeout_secs = 3\n";
+    let valid_toml = "schema_version = 1\ndefault_target = \"steamos\"\ntimeout_secs = 3\n";
     let report = core.write_config(valid_toml).unwrap();
     assert_eq!(report.config_path, "/esp/EFI/deckboot/deckboot.toml");
     assert_eq!(report.bytes_written, valid_toml.len() as u64);
