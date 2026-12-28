@@ -34,6 +34,43 @@ pub fn discover_uefi_targets(mode: ScanMode) -> DiscoveryReport {
     discover_targets(&mut backend, mode, &options)
 }
 
+/// Configuration, preferences and state all require the loaded device to be
+/// the unique internal GPT ESP. Never fall through to another filesystem.
+pub(crate) fn verified_host_esp() -> Result<Handle, &'static str> {
+    let loaded = open_protocol_get::<LoadedImage>(boot::image_handle())
+        .ok()
+        .and_then(|image| image.device())
+        .ok_or("Cannot identify loaded volume")?;
+    let volumes = UefiDiscoveryBackend
+        .enumerate_volumes()
+        .map_err(|_| "Cannot enumerate volumes")?;
+    let mut candidates = volumes.into_iter().filter(|v| v.metadata.is_internal_esp());
+    let mut host = candidates.next().ok_or("No verified internal GPT ESP")?;
+    if host.handle != loaded || candidates.next().is_some() {
+        return Err("Loaded volume is not the unique Host ESP");
+    }
+    for path in [r"\SteamOS\bootconf", r"\SteamOS\partsets"] {
+        if host
+            .path_exists(path)
+            .map_err(|_| "Cannot exclude SteamOS slot")?
+            && !host
+                .metadata
+                .part_label
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("esp"))
+        {
+            return Err("Cannot exclude SteamOS slot");
+        }
+    }
+    if host
+        .path_exists(&format!(r"\EFI\deckboot\{}", boot_config::ROLLBACK_MARKER))
+        .map_err(|_| "Cannot verify rollback status")?
+    {
+        return Err("Rollback pending - confirm recovery in the helper");
+    }
+    Ok(loaded)
+}
+
 /// Live UEFI [`DiscoveryBackend`] backed by `uefi::boot` services.
 ///
 /// Opens protocols strictly with `OpenProtocolAttributes::GetProtocol` and drops every

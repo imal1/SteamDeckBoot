@@ -636,7 +636,7 @@ log_c1_b2 = run_qemu_boot(
     required_patterns=[
         (
             "unconfirmed guarded boot pause",
-            r'\[LOOP_GUARD_STARTUP\] decision=paused cause=unconfirmed_guarded_boot timeout=0 held_input=false banner="Boot-Loop Guard paused auto-boot: SteamOS did not confirm previous boot"',
+            r'\[LOOP_GUARD_STARTUP\] decision=paused cause=unconfirmed_guarded_boot timeout=0 held_input=false banner="Auto-boot paused: SteamOS did not confirm last boot"',
         ),
         ("manual Windows boot allowed", r'\[LOOP_GUARD_MANUAL_BOOT\] .*label="Windows Boot Manager" bootnext=false'),
         ("manual chainload ok", r'\[CHAINLOAD_TARGET_OK\] .*all_volatile=true'),

@@ -34,6 +34,9 @@ pub const NVRAM_BOOT_LABEL: &str = "DeckBoot";
 /// Canonical Host ESP directory for DeckBoot assets and configuration (ADR-0008).
 pub const HOST_ESP_DIR: &str = "/esp/EFI/deckboot";
 
+/// A rollback is not committed until this marker has been durably removed.
+pub const ROLLBACK_MARKER: &str = "rollback.pending";
+
 /// Canonical Host ESP path for the Boot Manager UEFI binary (ADR-0008).
 pub const HOST_ESP_EFI_PATH: &str = "/esp/EFI/deckboot/deckboot.efi";
 

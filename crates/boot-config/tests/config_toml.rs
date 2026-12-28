@@ -265,3 +265,31 @@ fn bootnext_and_boot_guard_target_helpers_toggle_without_duplicates() {
     cfg.boot_guard_targets.push(String::from(id));
     assert!(cfg.is_boot_guard_target(id));
 }
+
+#[test]
+fn firmware_bootnext_edit_roundtrips_unknown_keys_comments_and_multiline_general() {
+    let raw=b"\xef\xbb\xbfschema_version = 1\nfuture = ['keep']\n[general]\nbootnext_targets = [\n  'USB',\n] # comment\n[theme]\ntitle = 'Mine'\n";
+    let target = r"esp:\EFI\Microsoft\Boot\bootmgfw.efi";
+    let changed = BootConfig::with_bootnext_preference(raw, target, true).unwrap();
+    assert!(changed.starts_with("\u{feff}schema_version = 1\nfuture = ['keep']\n[general]\n"));
+    assert!(changed.ends_with(" # comment\n[theme]\ntitle = 'Mine'\n"));
+    let loaded = BootConfig::from_toml_str(&changed).unwrap();
+    assert!(loaded.is_bootnext_target("USB") && loaded.is_bootnext_target(target));
+    let reverted = BootConfig::with_bootnext_preference(changed.as_bytes(), target, false).unwrap();
+    assert_eq!(
+        BootConfig::from_toml_str(&reverted).unwrap(),
+        BootConfig::from_toml_bytes(raw).unwrap()
+    );
+    let inserted = BootConfig::with_bootnext_preference(
+        b"schema_version = 1\n[theme]\ntitle = 'Mine'\n",
+        target,
+        true,
+    )
+    .unwrap();
+    assert!(
+        BootConfig::from_toml_str(&inserted)
+            .unwrap()
+            .is_bootnext_target(target)
+    );
+    assert!(BootConfig::with_bootnext_preference(b"schema_version = 2", target, true).is_err());
+}

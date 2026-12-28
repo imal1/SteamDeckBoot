@@ -407,3 +407,110 @@ fn parses_smbios_entry_points_and_extracts_steam_deck_product_name() {
         Some("Galileo")
     );
 }
+#[test]
+fn review_invalid_toml_must_not_arm_countdown() {
+    let invalid = b"schema_version = 1\ntimeout_secs = 01\n".to_vec();
+    assert!(matches!(
+        LoadedConfig::from_raw_result(Ok(invalid)),
+        LoadedConfig::EmergencyAscii { .. }
+    ));
+}
+
+#[test]
+fn explicit_unverified_bundle_disables_graphics_and_countdown_but_keeps_manual_boot() {
+    let bytes = b"schema_version = 1\ntimeout_secs = 3\n[theme]\nbundle_dir = 'themes/missing'\n";
+    let mut ctrl = MenuController::new(
+        LoadedConfig::from_raw_result(Ok(bytes.to_vec())),
+        sample_report(ScanMode::Fast, false),
+        true,
+    );
+    assert!(ctrl.is_emergency_ascii());
+    assert_eq!(ctrl.countdown_secs(), None);
+    assert!(matches!(
+        ctrl.handle_input(MenuInputEvent::Confirm),
+        MenuAction::BootTarget { .. }
+    ));
+}
+#[test]
+fn review_no_automatic_unrelated_os_when_configured_default_missing() {
+    let cfg = BootConfig {
+        default_target: Some(r"usb:\EFI\BOOT\BOOTX64.EFI".into()),
+        timeout_secs: 1,
+        ..BootConfig::default()
+    };
+    let mut ctrl = MenuController::new(
+        LoadedConfig::Graphical(cfg),
+        sample_report(ScanMode::Fast, false),
+        true,
+    );
+    if let MenuAction::BootTarget { target, .. } = ctrl.tick_countdown_second() {
+        panic!("unexpected auto boot into {}", target.label);
+    }
+}
+
+#[test]
+fn bootnext_after_failure_stays_on_failed_target_even_if_order_changed() {
+    let failed = r"esp:\EFI\MICROSOFT\BOOT\BOOTMGFW.EFI";
+    let mut report = sample_report(ScanMode::Fast, false);
+    report.targets.swap(1, 2);
+    let mut ctrl =
+        MenuController::new(LoadedConfig::Graphical(BootConfig::default()), report, true);
+    assert!(ctrl.focus_retry(failed));
+    assert_eq!(ctrl.countdown_secs(), None);
+    ctrl.handle_input(MenuInputEvent::ToggleBootNext);
+    assert!(
+        matches!(ctrl.handle_input(MenuInputEvent::Confirm),MenuAction::BootTarget{target,use_bootnext:true} if target.id==failed)
+    );
+    assert!(!ctrl.focus_retry("disconnected"));
+    ctrl.handle_input(MenuInputEvent::ToggleBootNext);
+    assert!(!matches!(
+        ctrl.handle_input(MenuInputEvent::Confirm),
+        MenuAction::BootTarget { .. }
+    ));
+    ctrl.handle_input(MenuInputEvent::MoveDown);
+    assert!(matches!(
+        ctrl.handle_input(MenuInputEvent::Confirm),
+        MenuAction::BootTarget { .. }
+    ));
+}
+#[test]
+fn review_ascii_tap_selects_its_visible_row() {
+    let ctrl = MenuController::new(
+        LoadedConfig::EmergencyAscii {
+            reason: "file missing".into(),
+        },
+        sample_report(ScanMode::Fast, false),
+        true,
+    );
+    // First row y=152..216, second row y=228..292.
+    assert_eq!(ctrl.touch_index(1280, 800, 150, 250), Some(1));
+    assert_eq!(ctrl.touch_index(1280, 800, 150, 220), None);
+    assert_eq!(ctrl.touch_index(1280, 800, 10, 250), None);
+    // The first visible row changes when the final item scrolls into view.
+    let mut report = sample_report(ScanMode::Fast, false);
+    report.targets = report.targets.iter().cycle().take(10).cloned().collect();
+    let mut scrolled = MenuController::new(
+        LoadedConfig::EmergencyAscii {
+            reason: "missing".into(),
+        },
+        report,
+        true,
+    );
+    scrolled.handle_input(MenuInputEvent::MoveUp);
+    assert_eq!(scrolled.touch_index(1280, 800, 150, 160), Some(3));
+}
+
+#[test]
+fn display_failure_cancels_countdown_and_removes_the_stale_countdown_message() {
+    let mut ctrl = MenuController::new(
+        LoadedConfig::Graphical(BootConfig::default()),
+        sample_report(ScanMode::Fast, false),
+        true,
+    );
+    ctrl.degrade_to_ascii("GOP output failed");
+    assert_eq!(ctrl.countdown_secs(), None);
+    assert_eq!(ctrl.tick_countdown_second(), MenuAction::None);
+    let text = render_ascii_emergency_text(&ctrl.build_ascii_view("0.1.0")).join("\n");
+    assert!(text.contains("GOP output failed"));
+    assert!(!text.contains("Auto-booting"));
+}

@@ -146,6 +146,7 @@ mod uefi_app {
                 deckboot_efi::uefi_boot_exec::init_uefi_boot_session(VERSION);
             let mut state_backend = UefiStateFileBackend::new();
             let mut next_banner: Option<MenuBanner> = None;
+            let mut retry_target_id = None;
 
             loop {
                 if !cleanup.warnings.is_empty() && next_banner.is_none() {
@@ -156,6 +157,7 @@ mod uefi_app {
                 }
                 let outcome = run_menu_session(UefiMenuOptions {
                     initial_banner: next_banner.take(),
+                    retry_target_id: retry_target_id.take(),
                     emit_smoke_trace: cfg!(feature = "smoke-loop-guard"),
                     emit_loop_guard_trace: cfg!(feature = "smoke-loop-guard"),
                     ..UefiMenuOptions::default()
@@ -167,6 +169,7 @@ mod uefi_app {
                         armed_state,
                         ..
                     } => {
+                        retry_target_id = Some(target.id.clone());
                         if use_bootnext {
                             if let Err(err) =
                                 execute_bootnext(&mut exec_backend, &target, &exec_ctx)
@@ -213,7 +216,10 @@ mod uefi_app {
                                         err.message
                                     );
                                     let hint = if err.can_fallback_to_bootnext {
-                                        format!("{} - press [B] for BootNext", err.message)
+                                        format!(
+                                            "{:?} failed - [B] BootNext, [Enter] retry",
+                                            err.stage
+                                        )
                                     } else {
                                         err.message
                                     };

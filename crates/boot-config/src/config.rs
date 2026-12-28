@@ -270,6 +270,10 @@ impl LoadedConfig {
     pub fn from_raw_result(raw: Result<Vec<u8>, &str>) -> Self {
         match raw {
             Ok(bytes) => match BootConfig::from_toml_bytes(&bytes) {
+                // No external bundle format is supported by this renderer yet.
+                Ok(cfg) if cfg.theme.bundle_dir.is_some() => Self::EmergencyAscii {
+                    reason: String::from("Theme bundle missing or unsupported"),
+                },
                 Ok(cfg) => Self::Graphical(cfg),
                 Err(err) => Self::EmergencyAscii {
                     reason: err.to_string(),
@@ -306,6 +310,36 @@ impl BootConfig {
         if enabled {
             self.bootnext_targets.push(String::from(target_id));
         }
+    }
+
+    /// Change only the effective BootNext array in an existing, valid config.
+    /// Preserve comments outside the value, unknown settings, sections and BOM.
+    pub fn with_bootnext_preference(
+        bytes: &[u8],
+        target_id: &str,
+        enabled: bool,
+    ) -> Result<String, ConfigError> {
+        if bytes.len() > MAX_CONFIG_BYTES {
+            return Err(ConfigError::FileTooLarge {
+                size: bytes.len(),
+                max: MAX_CONFIG_BYTES,
+            });
+        }
+        let input = core::str::from_utf8(bytes).map_err(|_| ConfigError::InvalidUtf8)?;
+        let stripped = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+        let offset = input.len() - stripped.len();
+        let mut parser = TomlParser::new(stripped);
+        let mut cfg = parser.parse_boot_config()?;
+        cfg.set_bootnext_target(target_id, enabled);
+        let array = format_toml_string_array(&cfg.bootnext_targets);
+        let mut edited = String::from(input);
+        if let Some(range) = parser.bootnext_value {
+            edited.replace_range(offset + range.start..offset + range.end, &array);
+        } else {
+            edited.insert_str(offset, &format!("bootnext_targets = {array}\n"));
+        }
+        Self::from_toml_bytes(edited.as_bytes())?;
+        Ok(edited)
     }
 
     /// Parses and validates a versioned TOML configuration from raw bytes (enforcing size cap,
@@ -456,6 +490,7 @@ enum TomlValue {
 
 struct TomlParser<'a> {
     src: &'a str,
+    bootnext_value: Option<core::ops::Range<usize>>,
     pos: usize,
     line: usize,
 }
@@ -464,6 +499,7 @@ impl<'a> TomlParser<'a> {
     fn new(src: &'a str) -> Self {
         Self {
             src,
+            bootnext_value: None,
             pos: 0,
             line: 1,
         }
@@ -761,6 +797,13 @@ impl<'a> TomlParser<'a> {
                 message: "invalid integer literal",
             });
         }
+        let digits = clean.trim_start_matches('-');
+        if digits.len() > 1 && digits.starts_with('0') {
+            return Err(ConfigError::SyntaxError {
+                line: start_line,
+                message: "leading zero in decimal integer",
+            });
+        }
         let val = clean.parse::<i64>().map_err(|_| ConfigError::SyntaxError {
             line: start_line,
             message: "integer literal out of range",
@@ -843,7 +886,14 @@ impl<'a> TomlParser<'a> {
                     message: "expected '=' after key",
                 });
             }
+            self.skip_horizontal_ws();
+            let value_start = self.pos;
             let value = self.parse_value(0)?;
+            if key == "bootnext_targets"
+                && matches!(current_section.as_deref(), None | Some("general"))
+            {
+                self.bootnext_value = Some(value_start..self.pos);
+            }
             self.expect_eol_or_eof()?;
 
             let scoped_key = match &current_section {

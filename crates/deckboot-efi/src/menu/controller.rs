@@ -46,6 +46,7 @@ pub struct MenuController {
     config: Option<BootConfig>,
     targets: Vec<BootTarget>,
     selected_index: usize,
+    retry_missing: bool,
     bootnext_ids: BTreeSet<String>,
     countdown_secs: Option<u16>,
     banner: Option<MenuBanner>,
@@ -85,11 +86,18 @@ impl MenuController {
             }
         };
 
-        let selected_index = resolve_default_index(config.as_ref(), &report.targets);
+        let resolved = resolve_default_index(config.as_ref(), &report.targets);
+        let selected_index = resolved.unwrap_or_default();
+        let countdown_secs = resolved.and(countdown_secs);
         let initial_banner = if report.targets.is_empty() {
             Some(MenuBanner {
                 level: BannerLevel::Warning,
                 text: String::from("No Boot Targets discovered - press [R] to Deep Scan"),
+            })
+        } else if resolved.is_none() {
+            Some(MenuBanner {
+                level: BannerLevel::Warning,
+                text: String::from(DEFAULT_UNAVAILABLE),
             })
         } else if let Some(secs) = countdown_secs {
             Some(MenuBanner {
@@ -112,6 +120,7 @@ impl MenuController {
             config,
             targets: report.targets,
             selected_index,
+            retry_missing: false,
             bootnext_ids,
             countdown_secs,
             banner: initial_banner,
@@ -146,7 +155,30 @@ impl MenuController {
 
     #[must_use]
     pub fn selected_target(&self) -> Option<&BootTarget> {
+        if self.retry_missing {
+            return None;
+        }
         self.targets.get(self.selected_index)
+    }
+
+    /// A retry after an unsuccessful handoff belongs to the exact failed ID.
+    /// If it disappeared, require explicit selection before Confirm or B.
+    #[must_use]
+    pub fn focus_retry(&mut self, id: &str) -> bool {
+        self.disable_countdown();
+        if let Some(index) = self
+            .targets
+            .iter()
+            .position(|t| t.id.eq_ignore_ascii_case(id))
+        {
+            self.selected_index = index;
+            self.retry_missing = false;
+            true
+        } else {
+            self.retry_missing = true;
+            self.set_error_banner("Failed target unavailable - select another system");
+            false
+        }
     }
 
     #[must_use]
@@ -182,7 +214,7 @@ impl MenuController {
         self.mode = RenderMode::AsciiEmergency {
             reason: reason.into(),
         };
-        self.countdown_secs = None;
+        self.disable_countdown();
     }
 
     /// Cancels active auto-boot countdown and displays a warning banner explaining why
@@ -198,7 +230,10 @@ impl MenuController {
     /// Configures active countdown seconds (refreshes the live countdown banner when active).
     /// Never activates countdown in ASCII emergency mode or with zero targets.
     pub fn set_countdown_secs(&mut self, secs: Option<u16>) {
-        if self.is_emergency_ascii() || self.targets.is_empty() {
+        if self.is_emergency_ascii()
+            || self.targets.is_empty()
+            || resolve_default_index(self.config.as_ref(), &self.targets).is_none()
+        {
             self.countdown_secs = None;
             return;
         }
@@ -296,6 +331,11 @@ impl MenuController {
     /// immediately without executing an unwanted boot or firmware reboot (`#8`).
     pub fn handle_input(&mut self, event: MenuInputEvent) -> MenuAction {
         let had_countdown = self.countdown_secs.take().is_some();
+        if matches!(event, MenuInputEvent::MoveUp | MenuInputEvent::MoveDown)
+            || matches!(event,MenuInputEvent::SelectIndex(i)|MenuInputEvent::ActivateIndex(i) if i<self.targets.len())
+        {
+            self.retry_missing = false;
+        }
 
         match event {
             MenuInputEvent::MoveUp => {
@@ -463,6 +503,29 @@ impl MenuController {
         });
     }
 
+    /// Map logical touch coordinates to a visible entry in the active menu.
+    #[must_use]
+    pub fn touch_index(&self, w: u32, h: u32, x: u32, y: u32) -> Option<usize> {
+        if self.is_emergency_ascii() {
+            boot_render::ascii_fallback::ascii_row_hit_index(
+                self.targets.len(),
+                self.selected_index,
+                w,
+                h,
+                x,
+                y,
+            )
+        } else {
+            boot_render::card_hit_index(
+                &self.build_graphical_view(boot_config::VERSION, None),
+                w,
+                h,
+                x,
+                y,
+            )
+        }
+    }
+
     /// Builds a [`MenuView`] for the locked `tiny-skia` Shared Render Core graphical menu.
     #[must_use]
     pub fn build_graphical_view(&self, version: &str, panel_hint: Option<String>) -> MenuView {
@@ -565,22 +628,20 @@ fn format_countdown_banner(target_label: &str, secs: u16) -> String {
     format!("Auto-booting {target_label} in {secs}s - press any key to cancel")
 }
 
-fn resolve_default_index(config: Option<&BootConfig>, targets: &[BootTarget]) -> usize {
-    if targets.is_empty() {
-        return 0;
-    }
-    let Some(default_key) = config.and_then(|c| c.default_target.as_deref()) else {
-        return 0;
+pub(crate) const DEFAULT_UNAVAILABLE: &str = "Default missing or ambiguous - choose a system";
+
+pub(crate) fn resolve_default_index(
+    config: Option<&BootConfig>,
+    targets: &[BootTarget],
+) -> Option<usize> {
+    let Some(key) = config.and_then(|c| c.default_target.as_deref()) else {
+        return (!targets.is_empty()).then_some(0);
     };
-    targets
-        .iter()
-        .position(|t| t.id.eq_ignore_ascii_case(default_key))
-        .or_else(|| {
-            targets
-                .iter()
-                .position(|t| t.label.eq_ignore_ascii_case(default_key))
-        })
-        .unwrap_or(0)
+    let mut matches = targets.iter().enumerate().filter(|(_, t)| {
+        t.id.eq_ignore_ascii_case(key) || (!key.contains(':') && t.label.eq_ignore_ascii_case(key))
+    });
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
 }
 
 const fn map_target_kind(kind: TargetKind) -> BootTargetKind {
