@@ -60,7 +60,12 @@ pub fn init_uefi_boot_session(
 ) -> (UefiBootExecBackend, BootExecContext, EphemeralCleanupReport) {
     let mut backend = UefiBootExecBackend::new();
     let _ = backend.disable_watchdog();
-    let time_init_usec = backend.current_time_usec();
+    // BLI timestamps share the firmware clock origin. The calibration delay
+    // is loader work, not the time spent in firmware before loader startup.
+    let time_init_usec = backend
+        .start_tsc
+        .checked_div(backend.ticks_per_usec)
+        .unwrap_or(0);
     let cleanup = cleanup_ephemeral_boot_slots(&mut backend);
     let ctx = BootExecContext::new(version, time_init_usec);
     (backend, ctx, cleanup)
@@ -70,8 +75,7 @@ impl BootExecBackend for UefiBootExecBackend {
     type ImageHandle = Handle;
 
     fn current_time_usec(&mut self) -> u64 {
-        let elapsed_ticks = read_tsc().saturating_sub(self.start_tsc);
-        if let Some(computed) = elapsed_ticks.checked_div(self.ticks_per_usec) {
+        if let Some(computed) = read_tsc().checked_div(self.ticks_per_usec) {
             self.fallback_usec = self.fallback_usec.max(computed);
             self.fallback_usec
         } else {

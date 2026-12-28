@@ -142,12 +142,18 @@ mod uefi_app {
             any(feature = "smoke-loop-guard", not(feature = "smoke-shutdown"))
         ))]
         {
-            let (mut exec_backend, exec_ctx, _cleanup) =
+            let (mut exec_backend, exec_ctx, mut cleanup) =
                 deckboot_efi::uefi_boot_exec::init_uefi_boot_session(VERSION);
             let mut state_backend = UefiStateFileBackend::new();
             let mut next_banner: Option<MenuBanner> = None;
 
             loop {
+                if !cleanup.warnings.is_empty() && next_banner.is_none() {
+                    next_banner = Some(MenuBanner {
+                        level: BannerLevel::Warning,
+                        text: format!("BootNext cleanup: {}", cleanup.warnings[0]),
+                    });
+                }
                 let outcome = run_menu_session(UefiMenuOptions {
                     initial_banner: next_banner.take(),
                     emit_smoke_trace: cfg!(feature = "smoke-loop-guard"),
@@ -231,6 +237,7 @@ mod uefi_app {
                         return Status::SUCCESS;
                     }
                 }
+                cleanup = deckboot_efi::boot_exec::cleanup_ephemeral_boot_slots(&mut exec_backend);
             }
         }
     }

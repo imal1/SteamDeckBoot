@@ -247,11 +247,15 @@ pub fn format_boot_var_name(boot_num: u16) -> String {
     format!("Boot{boot_num:04X}")
 }
 
-/// Parses a `BootXXXX` variable name (exact `"Boot"` prefix + 4 ASCII hex digits) into its `u16` slot number.
+/// Parses a `BootXXXX` variable name (exact `"Boot"` prefix + 4 uppercase ASCII hex digits) into its `u16` slot number.
 #[must_use]
 pub fn parse_boot_var_name(name: &str) -> Option<u16> {
     let hex = name.strip_prefix("Boot")?;
-    if hex.len() != 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if hex.len() != 4
+        || !hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'A'..=b'F'))
+    {
         return None;
     }
     u16::from_str_radix(hex, 16).ok()
@@ -294,7 +298,7 @@ pub fn decode_u64_le(bytes: &[u8]) -> Result<u64, LoadOptionError> {
 pub fn choose_ephemeral_boot_slot(existing_entries: &[(u16, bool)]) -> Option<u16> {
     if let Some(reused) = existing_entries
         .iter()
-        .filter(|&&(_, is_eph)| is_eph)
+        .filter(|&&(slot, is_eph)| is_eph && !(0x2000..=0x2fff).contains(&slot))
         .map(|&(num, _)| num)
         .min()
     {
@@ -350,7 +354,13 @@ pub fn append_file_path_node_bytes(
         if node_end > partition_device_path.len() {
             return Err(LoadOptionError::Truncated);
         }
-        if dev_type == DEVICE_TYPE_END && sub_type == SUBTYPE_END_ENTIRE {
+        if dev_type == DEVICE_TYPE_END {
+            if sub_type != SUBTYPE_END_ENTIRE
+                || node_len != 4
+                || node_end != partition_device_path.len()
+            {
+                return Err(LoadOptionError::InvalidLength);
+            }
             prefix_end = Some(offset);
             break;
         }
@@ -383,55 +393,60 @@ pub fn extract_load_option_gpt_uuid_and_path(
     let mut joined_path = String::new();
     let mut offset = 0usize;
 
-    while offset + 4 <= file_path_list.len() {
-        let dev_type = file_path_list[offset];
-        let sub_type = file_path_list[offset + 1];
-        let node_len = usize::from(u16::from_le_bytes([
-            file_path_list[offset + 2],
-            file_path_list[offset + 3],
-        ]));
-        if node_len < 4 {
-            break;
-        }
-        let Some(node_end) = offset.checked_add(node_len) else {
-            break;
+    let mut seen_hd = false;
+    loop {
+        let Some(header) = file_path_list.get(offset..offset + 4) else {
+            return (None, None);
         };
-        if node_end > file_path_list.len() {
-            break;
-        }
-        if dev_type == DEVICE_TYPE_END && sub_type == SUBTYPE_END_ENTIRE {
-            break;
-        }
-
-        if dev_type == DEVICE_TYPE_MEDIA
-            && sub_type == SUBTYPE_MEDIA_HARD_DRIVE
-            && node_len >= HARD_DRIVE_NODE_MIN_LEN
-            && gpt_uuid.is_none()
-        {
-            let node = &file_path_list[offset..node_end];
-            let format = node[40];
-            let sig_type = node[41];
-            let mut sig = [0u8; 16];
-            sig.copy_from_slice(&node[24..40]);
-            if format == PARTITION_FORMAT_GPT && sig_type == SIGNATURE_TYPE_GUID && sig != [0u8; 16]
-            {
-                gpt_uuid = Some(sig);
+        let len = usize::from(u16::from_le_bytes([header[2], header[3]]));
+        let Some(node) = file_path_list
+            .get(offset..offset + len)
+            .filter(|n| n.len() >= 4)
+        else {
+            return (None, None);
+        };
+        offset += len;
+        match (header[0], header[1]) {
+            (DEVICE_TYPE_END, SUBTYPE_END_ENTIRE) if len == 4 && offset == file_path_list.len() => {
+                break;
             }
-        } else if dev_type == DEVICE_TYPE_MEDIA && sub_type == SUBTYPE_MEDIA_FILE_PATH {
-            let payload = &file_path_list[offset + 4..node_end];
-            if let Some(segment) = decode_utf16le_nul(payload) {
+            (DEVICE_TYPE_END, _) => return (None, None),
+            (DEVICE_TYPE_MEDIA, SUBTYPE_MEDIA_HARD_DRIVE) => {
+                if seen_hd || len != HARD_DRIVE_NODE_MIN_LEN || !joined_path.is_empty() {
+                    return (None, None);
+                }
+                seen_hd = true;
+                let mut sig = [0u8; 16];
+                sig.copy_from_slice(&node[24..40]);
+                if node[40] == PARTITION_FORMAT_GPT
+                    && node[41] == SIGNATURE_TYPE_GUID
+                    && sig != [0; 16]
+                {
+                    gpt_uuid = Some(sig);
+                }
+            }
+            (DEVICE_TYPE_MEDIA, SUBTYPE_MEDIA_FILE_PATH) => {
+                let payload = &node[4..];
+                let Some(segment) = decode_utf16le_nul(payload) else {
+                    return (None, None);
+                };
+                if segment.is_empty() || encode_utf16le_nul(&segment) != payload {
+                    return (None, None);
+                }
                 for part in segment.split(['\\', '/']) {
+                    if part == ".." {
+                        return (None, None);
+                    }
                     if !part.is_empty() && part != "." {
                         joined_path.push('\\');
                         joined_path.push_str(part);
                     }
                 }
             }
+            _ if seen_hd || !joined_path.is_empty() => return (None, None),
+            _ => {}
         }
-
-        offset = node_end;
     }
-
     let path = if joined_path.is_empty() {
         None
     } else {
