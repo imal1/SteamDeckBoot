@@ -226,6 +226,27 @@ impl EspBackend for FsEspBackend {
         Ok(resolved.is_file())
     }
 
+    fn native_efi_header(
+        &self,
+        esp: &HostEspCandidate,
+        path: &str,
+    ) -> Result<Option<(Vec<u8>, u64)>, HelperError> {
+        let Some(resolved) = resolve_readonly_esp_path(Path::new(&esp.mount_path), path)? else {
+            return Ok(None);
+        };
+        let io = |e| HelperError::StorageIo {
+            detail: format!("cannot read native EFI {}: {e}", resolved.display()),
+        };
+        let file = fs::File::open(&resolved).map_err(io)?;
+        let meta = file.metadata().map_err(io)?;
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        let mut header = vec![0; meta.len().min(16 * 1024) as usize];
+        (&file).read_exact(&mut header).map_err(io)?;
+        Ok(Some((header, meta.len())))
+    }
+
     fn read_esp_file_readonly(
         &self,
         esp: &HostEspCandidate,

@@ -62,7 +62,11 @@ fn seed_sandbox(tmp: &Path) -> (SandboxConfig, std::path::PathBuf) {
     fs::create_dir_all(esp.join("EFI/BOOT")).unwrap();
     fs::create_dir_all(esp.join("EFI/steamos")).unwrap();
     fs::write(esp.join("EFI/BOOT/BOOTX64.EFI"), b"UNMODIFIED_BOOTX64").unwrap();
-    fs::write(esp.join("EFI/steamos/steamcl.efi"), b"UNMODIFIED_STEAMCL").unwrap();
+    fs::write(
+        esp.join("EFI/steamos/steamcl.efi"),
+        minimal_valid_uefi_pe(b"UNMODIFIED_STEAMCL"),
+    )
+    .unwrap();
 
     write_efivar(
         &sandbox.efivars_dir(),
@@ -269,7 +273,7 @@ fn varlink_server_introspection_and_lifecycle_round_trip_with_varlinkctl() {
     );
     assert_eq!(
         sha256_hex(&fs::read(sandbox.esp_dir().join("EFI/steamos/steamcl.efi")).unwrap()),
-        sha256_hex(b"UNMODIFIED_STEAMCL")
+        sha256_hex(&minimal_valid_uefi_pe(b"UNMODIFIED_STEAMCL"))
     );
 
     let _ = tx.send(());

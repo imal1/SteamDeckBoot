@@ -1041,7 +1041,7 @@ fn setup_dual_boot_windows_env(tmp: &TempDir) -> (MockWindowsPlatform, PathBuf, 
 
     fs::write(
         esp_root.join("EFI/Microsoft/Boot/bootmgfw.efi"),
-        b"WINDOWS_BOOTMGFW_NATIVE",
+        minimal_valid_uefi_pe(b"WINDOWS_BOOTMGFW_NATIVE"),
     )
     .unwrap();
     fs::write(
@@ -1212,7 +1212,7 @@ fn windows_helper_full_lifecycle_zero_overwrite_boot_guard_toggle_and_safe_resto
     let tmp = TempDir::new().unwrap();
     let (platform, esp_root, staged_efi) = setup_dual_boot_windows_env(&tmp);
 
-    let h_bootmgfw = sha256_hex(b"WINDOWS_BOOTMGFW_NATIVE");
+    let h_bootmgfw = sha256_hex(&minimal_valid_uefi_pe(b"WINDOWS_BOOTMGFW_NATIVE"));
     let h_steamcl = sha256_hex(b"STEAMOS_STEAMCL_NATIVE");
     let h_bootx64 = sha256_hex(b"FALLBACK_BOOTX64");
 

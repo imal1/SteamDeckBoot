@@ -424,13 +424,10 @@ impl<P: HelperPlatform> HelperCore<P> {
     pub fn uninstall(&self, request: UninstallRequest) -> Result<UninstallReport, HelperError> {
         self.audited("uninstall", |audit| {
         let candidates = self.platform.probe().probe_esp_candidates()?;
-        let selected_esp = select_host_esp(&candidates);
-        let entries = enumerate_boot_entries(self.platform.firmware(), selected_esp.as_ref().ok())?;
-        let native_nums: Vec<u16> = entries
-            .iter()
-            .filter(|e| e.is_native_os)
-            .map(|e| e.boot_num)
-            .collect();
+        let esp = select_host_esp(&candidates).map_err(|detail|HelperError::HostEspInvalid {detail})?;
+        let fw = self.platform.firmware();
+        let entries = enumerate_boot_entries(fw,Some(&esp))?;
+        let native_nums = verified_native_slots(self.platform.esp(),&esp,&entries);
 
         if native_nums.is_empty() {
             return Err(HelperError::NoNativeBootEntry {
@@ -475,24 +472,30 @@ impl<P: HelperPlatform> HelperCore<P> {
         )?;
 
         audit.changes.push(format!("nvram:write:BootOrder={restored_order:?}"));
-        for &num in &deckboot_nums {
-            self.platform
-                .firmware()
-                .delete_var(EFI_GLOBAL_VARIABLE_GUID_STR, &format_boot_var_name(num))?;
-            audit.changes.push(format!("nvram:delete:Boot{num:04X}"));
+        let actual = read_boot_order(fw)?;
+        let current_entries = enumerate_boot_entries(fw,Some(&esp))?;
+        if actual != restored_order || !verified_native_slots(self.platform.esp(),&esp,&current_entries)
+            .iter().any(|num| actual.contains(num) && native_nums.contains(num)) {
+            return Err(HelperError::FirmwareIo {detail:"failed to verify restored BootOrder with a usable native loader".into()});
         }
-        for &num in &ephemeral_nums {
-            self.platform
-                .firmware()
-                .delete_var(EFI_GLOBAL_VARIABLE_GUID_STR, &format_boot_var_name(num))?;
+        for num in deckboot_nums.iter().chain(&ephemeral_nums) {
+            if !current_entries.iter().any(|e| e.boot_num==*num && (e.is_deckboot || e.is_ephemeral) && entries.contains(e)) {
+                return Err(HelperError::FirmwareIo { detail:format!("ownership of Boot{num:04X} changed during uninstall")});
+            }
+        }
+        if crate::diagnostics::read_boot_next(fw)?.is_some_and(|n| deckboot_nums.contains(&n)||ephemeral_nums.contains(&n)) {
+            fw.delete_var(EFI_GLOBAL_VARIABLE_GUID_STR,"BootNext")?;
+            audit.changes.push("nvram:delete:BootNext".into());
+            if fw.read_var(EFI_GLOBAL_VARIABLE_GUID_STR,"BootNext")?.is_some() {
+                return Err(HelperError::FirmwareIo {detail:"failed to verify BootNext removal".into()});
+            }
+        }
+        for &num in deckboot_nums.iter().chain(&ephemeral_nums) {
+            fw.delete_var(EFI_GLOBAL_VARIABLE_GUID_STR, &format_boot_var_name(num))?;
             audit.changes.push(format!("nvram:delete:Boot{num:04X}"));
         }
 
-        let removed_esp_dir = match selected_esp {
-            Ok(esp) => self.platform.esp().remove_deckboot_dir(&esp)?,
-            Err(_) => false,
-        };
-
+        let removed_esp_dir = self.platform.esp().remove_deckboot_dir(&esp)?;
         if removed_esp_dir { audit.changes.push("esp:remove:EFI/deckboot".into()); }
         self.clear_expected_efi_hash()?;
         audit.changes.push("state:remove:install_state.json".into());
@@ -664,6 +667,10 @@ pub fn validate_uefi_pe32_plus(bytes: &[u8]) -> Result<(), HelperError> {
             ),
         });
     }
+    uefi_pe_sections(bytes, bytes.len() as u64).map(|_| ())
+}
+
+fn uefi_pe_sections(bytes: &[u8], file_size: u64) -> Result<&[u8], HelperError> {
     if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
         return Err(HelperError::InvalidEfiImage {
             detail: "missing DOS MZ header".to_string(),
@@ -729,12 +736,87 @@ pub fn validate_uefi_pe32_plus(bytes: &[u8]) -> Result<(), HelperError> {
         });
     }
 
-    boot_config::pe::check_layout(bytes, bytes.len() as u64, opt_offset, opt_size).map_err(
-        |err| HelperError::InvalidEfiImage {
+    boot_config::pe::check_layout(bytes, file_size, opt_offset, opt_size).map_err(|err| {
+        HelperError::InvalidEfiImage {
             detail: format!("invalid PE layout: {err:?}"),
-        },
-    )?;
-    Ok(())
+        }
+    })
+}
+
+fn verified_native_slots(
+    files: &impl EspBackend,
+    esp: &HostEspCandidate,
+    entries: &[FirmwareBootEntryInfo],
+) -> Vec<u16> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            if !entry.is_native_os || !on_partition(entry.gpt_part_uuid.as_deref(), esp) {
+                return None;
+            }
+            let rel = entry
+                .efi_file_path
+                .as_ref()?
+                .strip_prefix('\\')?
+                .replace('\\', "/");
+            let (header, size) = files.native_efi_header(esp, &rel).ok()??;
+            let sections = uefi_pe_sections(&header, size).ok()?;
+            if rel.to_ascii_lowercase().starts_with("efi/linux/")
+                && !sections
+                    .as_chunks::<40>()
+                    .0
+                    .iter()
+                    .any(|sec| &sec[..8] == b".linux\0\0" && sec[16..20] != [0; 4])
+            {
+                return None;
+            }
+            Some(entry.boot_num)
+        })
+        .collect()
+}
+
+fn is_stage_one_loader(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    match lower.split('\\').collect::<Vec<_>>().as_slice() {
+        ["", "efi", "steamos", "steamcl.efi"]
+        | ["", "efi", "microsoft", "boot", "bootmgfw.efi"] => true,
+        ["", "efi", "linux", name] => name.len() > 4 && name.ends_with(".efi"),
+        [
+            "",
+            "efi",
+            vendor,
+            "shimx64.efi"
+            | "grubx64.efi"
+            | "systemd-bootx64.efi"
+            | "refind_x64.efi"
+            | "limine_x64.efi",
+        ] => !matches!(
+            *vendor,
+            "tools" | "deckboot" | "steamos" | "microsoft" | "boot"
+        ),
+        _ => false,
+    }
+}
+
+fn hd_matches_host(path: &[u8], esp: &HostEspCandidate) -> bool {
+    let mut nodes = path;
+    while let Some(header) = nodes.get(..4) {
+        let len = usize::from(u16::from_le_bytes([header[2], header[3]]));
+        if len < 4 || len > nodes.len() {
+            return false;
+        }
+        if header[..2] == [4, 1] {
+            return len == 42
+                && nodes[4..8] == esp.partition_number.to_le_bytes()
+                && nodes[8..16] == esp.partition_start_lba.to_le_bytes()
+                && nodes[16..24] == esp.partition_size_lba.to_le_bytes();
+        }
+        if header[0] == 3 && matches!(header[1], 5 | 15 | 16 | 26) {
+            return false;
+        }
+        nodes = &nodes[len..];
+    }
+    false
 }
 
 pub(crate) fn validate_config_toml(
@@ -1022,7 +1104,11 @@ pub(crate) fn enumerate_boot_entries(
             && !own_path
             && !is_ephemeral
             && !is_firmware_generic
-            && efi_file_path.as_deref().is_some_and(|p| !p.is_empty());
+            && efi_file_path.as_deref().is_some_and(is_stage_one_loader)
+            && host.is_some_and(|esp| {
+                on_partition(gpt_part_uuid.as_deref(), esp)
+                    && hd_matches_host(&opt.file_path_list, esp)
+            });
 
         out.push(FirmwareBootEntryInfo {
             boot_num,

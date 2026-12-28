@@ -184,10 +184,10 @@ fn steamos_sandbox_end_to_end_zero_overwrite_permissions_and_keep_snapshots() {
     fs::create_dir_all(steamcl.parent().unwrap()).unwrap();
     fs::create_dir_all(bootmgfw.parent().unwrap()).unwrap();
     fs::write(&bootx64, b"NATIVE_BOOTX64_BYTES").unwrap();
-    fs::write(&steamcl, b"NATIVE_STEAMCL_BYTES").unwrap();
+    fs::write(&steamcl, minimal_valid_uefi_pe(b"NATIVE_STEAMCL_BYTES")).unwrap();
     fs::write(&bootmgfw, b"NATIVE_BOOTMGFW_BYTES").unwrap();
     let h_bootx64 = sha256_hex(b"NATIVE_BOOTX64_BYTES");
-    let h_steamcl = sha256_hex(b"NATIVE_STEAMCL_BYTES");
+    let h_steamcl = sha256_hex(&minimal_valid_uefi_pe(b"NATIVE_STEAMCL_BYTES"));
     let h_bootmgfw = sha256_hex(b"NATIVE_BOOTMGFW_BYTES");
 
     // Seed SecureBoot=0, SteamOS Boot0001, Insyde Boot2001, BootOrder=[0x0001, 0x2001]

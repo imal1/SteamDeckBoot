@@ -51,6 +51,7 @@ struct RecordingFirmware {
     vars: Mutex<BTreeMap<(String, String), EfiVarRecord>>,
     ops: Mutex<Vec<String>>,
     fail_boot_order_write: Mutex<bool>,
+    ignore_boot_order_write: bool,
 }
 
 impl RecordingFirmware {
@@ -130,6 +131,9 @@ impl FirmwareBackend for RecordingFirmware {
             });
         }
         self.ops.lock().unwrap().push(format!("fw:write:{name}"));
+        if name == "BootOrder" && self.ignore_boot_order_write {
+            return Ok(());
+        }
         self.vars.lock().unwrap().insert(
             (guid.to_ascii_lowercase(), name.to_string()),
             EfiVarRecord {
@@ -166,11 +170,25 @@ impl FirmwareBackend for RecordingFirmware {
 
 #[derive(Default)]
 struct RecordingEsp {
+    native: Mutex<BTreeMap<String, Vec<u8>>>,
     files: Mutex<BTreeMap<String, Vec<u8>>>,
     ops: Mutex<Vec<String>>,
 }
 
 impl EspBackend for RecordingEsp {
+    fn read_esp_file_readonly(
+        &self,
+        _esp: &HostEspCandidate,
+        rel_path: &str,
+    ) -> Result<Option<Vec<u8>>, HelperError> {
+        Ok(self
+            .native
+            .lock()
+            .unwrap()
+            .get(&rel_path.to_ascii_lowercase())
+            .cloned())
+    }
+
     fn read_deckboot_file(
         &self,
         _esp: &HostEspCandidate,
@@ -397,6 +415,10 @@ fn setup_steam_deck_platform() -> SharedLogPlatform {
         &EfiLoadOption::new_active("EFI DVD/CDROM", vec![0x7F, 0xFF, 0x04, 0x00], vec![]),
     );
     p.firmware.set_boot_order(&[0x0001, 0x0000, 0x2001, 0x2002]);
+    p.esp.native.lock().unwrap().insert(
+        "efi/steamos/steamcl.efi".into(),
+        minimal_valid_uefi_pe(b"native"),
+    );
     p
 }
 
@@ -791,4 +813,66 @@ fn install_skips_persistent_references_and_filters_ephemeral_entries() {
         .unwrap();
     assert_eq!(report.deckboot_boot_num, 4);
     assert_eq!(report.boot_order, vec![4, 1, 0, 2]);
+}
+
+#[test]
+fn uninstall_requires_verified_host_native_loader_and_readback_before_deleting() {
+    for fault in [
+        "missing",
+        "truncated",
+        "other-gpt",
+        "other-number",
+        "tool",
+        "inactive",
+        "ambiguous",
+        "readback",
+    ] {
+        let mut p = setup_steam_deck_platform();
+        let mut option = os_load_option("SteamOS", r"\EFI\steamos\steamcl.efi");
+        match fault {
+            "missing" => p.esp.native.lock().unwrap().clear(),
+            "truncated" => p
+                .esp
+                .native
+                .lock()
+                .unwrap()
+                .values_mut()
+                .next()
+                .unwrap()
+                .truncate(200),
+            "other-gpt" => option.file_path_list[24] ^= 1,
+            "other-number" => option.file_path_list[4] ^= 1,
+            "tool" => {
+                option = os_load_option("SteamOS", r"\EFI\tools\shellx64.efi");
+                p.esp.native.lock().unwrap().insert(
+                    "efi/tools/shellx64.efi".into(),
+                    minimal_valid_uefi_pe(b"tool"),
+                );
+            }
+            "inactive" => option.attributes = 0,
+            "ambiguous" => p.probe.candidates.lock().unwrap().push(valid_esp()),
+            "readback" => p.firmware.ignore_boot_order_write = true,
+            _ => unreachable!(),
+        }
+        p.firmware.set_boot_entry(1, &option);
+        p.firmware
+            .set_boot_entry(2, &os_load_option("DeckBoot", DECKBOOT_EFI_UEFI_PATH));
+        p.firmware.set_boot_order(&[2, 1]);
+        let core = HelperCore::new(p);
+        let err = core.uninstall(UninstallRequest {
+            keep_snapshots: false,
+        });
+        assert!(err.is_err(), "accepted {fault}");
+        let p = core.platform();
+        assert!(p.esp.ops.lock().unwrap().is_empty());
+        assert!(p.service.ops.lock().unwrap().is_empty());
+        assert!(
+            p.firmware
+                .ops
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|op| fault == "readback" && op == "fw:write:BootOrder")
+        );
+    }
 }

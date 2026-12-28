@@ -75,6 +75,18 @@ pub trait EspBackend {
         rel_path: &str,
     ) -> Result<bool, HelperError>;
 
+    /// Header prefix and actual size for read-only native loader checks (including large UKIs).
+    fn native_efi_header(
+        &self,
+        esp: &HostEspCandidate,
+        path: &str,
+    ) -> Result<Option<(Vec<u8>, u64)>, HelperError> {
+        Ok(self.read_esp_file_readonly(esp, path)?.map(|bytes| {
+            let size = bytes.len() as u64;
+            (bytes, size)
+        }))
+    }
+
     /// Strictly read-only bounded file read on an ESP partition (e.g. verifying
     /// `\EFI\steamos\steamcl.efi` PE32+ integrity without ever writing outside `EFI/deckboot/`).
     fn read_esp_file_readonly(
