@@ -547,6 +547,10 @@ fn recheck_retry_unplugged_during_deep_scan() {
             .contains("select another system")
     );
     ctrl.handle_input(MenuInputEvent::MoveUp);
+    assert!(
+        ctrl.banner()
+            .is_none_or(|b| !b.text.contains("select another system"))
+    );
     assert!(matches!(
         ctrl.handle_input(MenuInputEvent::Confirm),
         MenuAction::BootTarget {

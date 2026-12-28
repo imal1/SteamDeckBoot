@@ -341,10 +341,18 @@ impl MenuController {
             self.set_warning_banner("Selected target unavailable - select another system");
             return MenuAction::Redraw;
         }
-        if matches!(event, MenuInputEvent::MoveUp | MenuInputEvent::MoveDown)
-            || matches!(event,MenuInputEvent::SelectIndex(i)|MenuInputEvent::ActivateIndex(i) if i<self.targets.len())
-        {
+        let reselected = self.retry_missing
+            && !self.targets.is_empty()
+            && (matches!(event, MenuInputEvent::MoveUp | MenuInputEvent::MoveDown)
+                || matches!(event,MenuInputEvent::SelectIndex(i)|MenuInputEvent::ActivateIndex(i) if i<self.targets.len()));
+        if reselected {
             self.retry_missing = false;
+            if self.banner.as_ref().is_some_and(|b| {
+                b.text
+                    .ends_with("target unavailable - select another system")
+            }) {
+                self.clear_banner();
+            }
         }
 
         match event {
@@ -384,7 +392,7 @@ impl MenuController {
                 if had_countdown {
                     self.set_countdown_cancelled_banner();
                 }
-                if idx < self.targets.len() && idx != self.selected_index {
+                if idx < self.targets.len() && (idx != self.selected_index || reselected) {
                     self.selected_index = idx;
                     MenuAction::Redraw
                 } else if had_countdown {
